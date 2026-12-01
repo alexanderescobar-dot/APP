@@ -88,3 +88,5 @@ th { color: #93c5fd; }
 .tab { background: #1f2937; color: var(--text); border: 1px solid #374151; padding: 10px 16px; border-radius: 8px; cursor: pointer; font-weight: bold; }
 .tab.active { background: var(--accent); color: #052e16; border-color: var(--accent); }
 .module[hidden] { display: none !important; }
+
+.ai-preview { display: block; max-width: 100%; max-height: 420px; margin: 12px 0 4px; border: 1px solid var(--border); border-radius: 10px; }

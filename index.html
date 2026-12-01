@@ -226,10 +226,11 @@
     <div id="module-ia" class="module" hidden>
     <section class="card">
       <h2>Lector de capturas con IA</h2>
-      <p class="hint">Sube una captura de un análisis/apuesta y la IA extraerá las líneas visibles con su porcentaje. La clave de IA se usa en el servidor, nunca en el navegador. Funciona con Gemini (gratis con cuenta Gmail) u OpenAI.</p>
+      <p class="hint">Sube una captura de un análisis/apuesta y la IA extraerá las líneas visibles con su porcentaje. Si la captura muestra cuotas en vez de porcentajes, se calcula el porcentaje implícito (100 / cuota) y se marca como <strong>(calc.)</strong>. La clave de IA se usa en el servidor, nunca en el navegador.</p>
       <label>Captura (PNG/JPG)
         <input type="file" id="ai-file" accept="image/png,image/jpeg,image/webp">
       </label>
+      <img id="ai-preview" class="ai-preview" alt="Captura cargada" hidden>
       <label>Contexto opcional
         <textarea id="ai-note" rows="3" placeholder="Ej: solo quiero las líneas de córners y tarjetas"></textarea>
       </label>

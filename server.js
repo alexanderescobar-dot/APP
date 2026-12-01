@@ -985,7 +985,13 @@ const GEMINI_FALLBACKS = (process.env.GEMINI_FALLBACK_MODELS || "gemini-3.1-flas
   .split(",").map(m => m.trim()).filter(Boolean);
 
 function aiPrompt(note = "") {
-  return "Analiza la captura de pantalla de un análisis deportivo. Extrae TODAS las líneas visibles y el porcentaje asociado a cada una. No inventes porcentajes: si no aparece, usa null. Devuelve SOLO JSON con esta forma: {\"lines\":[{\"label\":\"Nombre de la línea\",\"percent\":\"70%\",\"raw\":\"texto original\"}],\"note\":\"Observación breve\"}. Contexto adicional del usuario: " + note;
+  return "Analiza la captura de pantalla de un análisis deportivo. Extrae TODAS las líneas visibles con su porcentaje o su cuota. Reglas: " +
+    "1) percent: el porcentaje visible tal cual (ejemplo \"67%\"). " +
+    "2) Si NO hay porcentaje pero SÍ hay cuota, calcula el porcentaje implícito = 100 / cuota y redondéalo a 1 decimal (ejemplo cuota 1.85 => \"54.1%\"), marcando calculated=true. " +
+    "3) odds: la cuota visible como número (ejemplo 1.85), o null si no aparece. " +
+    "4) No inventes datos: si no hay ni porcentaje ni cuota, percent=null y calculated=false. " +
+    "Devuelve SOLO JSON con esta forma: {\"lines\":[{\"label\":\"Nombre de la línea\",\"percent\":\"70%\",\"odds\":null,\"calculated\":false,\"raw\":\"texto original\"}],\"note\":\"Observación breve\"}. " +
+    "Contexto adicional del usuario: " + note;
 }
 
 function parseAiContent(content) {
@@ -997,11 +1003,26 @@ function parseAiContent(content) {
     err.raw = String(content || "").slice(0, 600);
     throw err;
   }
-  const lines = (parsed.lines || []).map(l => ({
-    label: String(l.label || l.linea || l.name || ""),
-    percent: String(l.percent ?? l.porcentaje ?? l.value ?? ""),
-    raw: String(l.raw || l.texto || "")
-  }));
+  const lines = (parsed.lines || []).map(l => {
+    const label = String(l.label || l.linea || l.name || "");
+    const raw = String(l.raw || l.texto || "");
+    let percent = l.percent ?? l.porcentaje ?? l.value ?? "";
+    percent = percent == null ? "" : String(percent).trim();
+    if (/^(null|undefined|nan)$/i.test(percent)) percent = "";
+    const oddsNumber = Number(String(l.odds ?? l.cuota ?? "").replace(",", ".").replace(/[^0-9.]/g, ""));
+    let calculated = l.calculated === true || l.calculado === true;
+    if (!percent && Number.isFinite(oddsNumber) && oddsNumber > 1) {
+      percent = (100 / oddsNumber).toFixed(1) + "%";
+      calculated = true;
+    }
+    return {
+      label,
+      percent,
+      odds: Number.isFinite(oddsNumber) && oddsNumber > 1 ? oddsNumber : null,
+      calculated,
+      raw
+    };
+  });
   return { lines, note: String(parsed.note || parsed.nota || "") };
 }
 
@@ -1064,7 +1085,7 @@ async function geminiVision(image, prompt) {
         const err = new Error(`Gemini (${model}) no devolvió texto: ` + reason);
         err.status = 502; lastErr = err; continue;
       }
-      return content;
+      return { content, model };
     } catch (e) {
       if ([404, 429, 503].includes(e.status)) { lastErr = e; continue; }
       throw e;
@@ -1087,9 +1108,15 @@ app.post("/api/ai/screenshot", async (req, res) => {
       return res.status(400).json({ error: "Debes adjuntar una imagen (PNG/JPG)." });
     }
     const prompt = aiPrompt(note);
-    const content = hasGemini ? await geminiVision(image, prompt) : await openaiVision(image, prompt);
+    let content, model;
+    if (hasGemini) {
+      const r = await geminiVision(image, prompt);
+      content = r.content; model = r.model;
+    } else {
+      content = await openaiVision(image, prompt); model = OPENAI_MODEL;
+    }
     const result = parseAiContent(content);
-    res.json({ ...result, provider: hasGemini ? "gemini" : "openai" });
+    res.json({ ...result, provider: hasGemini ? "gemini" : "openai", model });
   } catch (e) { res.status(e.status || 500).json({ error: e.message, raw: e.raw }); }
 });
 

@@ -210,13 +210,41 @@
     el("bt-result-card").hidden = false;
   }
 
-  function fileToDataURL(file){
+  function prepareImage(file){
     return new Promise(function(resolve, reject){
       var reader = new FileReader();
-      reader.onload = function(){ resolve(reader.result); };
+      reader.onload = function(){
+        var img = new Image();
+        img.onload = function(){
+          var max = 1800;
+          var scale = Math.min(1, max / Math.max(img.width, img.height));
+          var w = Math.round(img.width * scale);
+          var h = Math.round(img.height * scale);
+          var canvas = document.createElement("canvas");
+          canvas.width = w; canvas.height = h;
+          var ctx = canvas.getContext("2d");
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(0, 0, w, h);
+          ctx.drawImage(img, 0, 0, w, h);
+          var url = canvas.toDataURL("image/jpeg", 0.9);
+          resolve({ dataUrl: url, preview: url, width: w, height: h });
+        };
+        img.onerror = function(){ reject(new Error("No se pudo abrir la imagen. Usa PNG o JPG.")); };
+        img.src = reader.result;
+      };
       reader.onerror = function(){ reject(new Error("No se pudo leer la imagen.")); };
       reader.readAsDataURL(file);
     });
+  }
+
+  function showAiPreview(file){
+    var box = el("ai-preview");
+    if(!box) return;
+    prepareImage(file).then(function(img){
+      box.src = img.preview;
+      box.hidden = false;
+      setStatus("ai-status", "Captura cargada (" + img.width + "x" + img.height + "). Pulsa Leer porcentajes.");
+    }).catch(function(e){ setStatus("ai-status", e.message, true); });
   }
 
   async function runAi(){
@@ -224,24 +252,32 @@
     if(!file){ setStatus("ai-status", "Selecciona una captura primero.", true); return; }
     setStatus("ai-status", "Leyendo captura con IA...");
     try {
-      var image = await fileToDataURL(file);
+      var img = await prepareImage(file);
+      var box = el("ai-preview");
+      if(box){ box.src = img.preview; box.hidden = false; }
       var data = await fetchJson("/api/ai/screenshot", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ image: image, note: el("ai-note").value || "" })
+        body: JSON.stringify({ image: img.dataUrl, note: el("ai-note").value || "" })
       });
       var body = el("ai-rows"); body.innerHTML = "";
-      (data.lines || []).forEach(function(line){
+      var lines = data.lines || [];
+      lines.forEach(function(line){
         var tr = document.createElement("tr");
         addCell(tr, line.label);
-        addCell(tr, line.percent || "-");
+        addCell(tr, line.percent ? line.percent + (line.calculated ? " (calc.)" : "") : "-");
         addCell(tr, line.raw);
         body.appendChild(tr);
       });
       el("ai-note-out").textContent = data.note || "";
       el("ai-result-card").hidden = false;
       var provider = data.provider === "gemini" ? " · Gemini" : data.provider === "openai" ? " · OpenAI" : "";
-      setStatus("ai-status", "Listo: " + (data.lines || []).length + " líneas detectadas" + provider + ".");
+      if(lines.length === 0){
+        setStatus("ai-status", "No se detectaron líneas en la captura. Prueba con una imagen más nítida o recortada." , true);
+      } else {
+        var calc = lines.filter(function(l){ return l.calculated; }).length;
+        setStatus("ai-status", "Listo: " + lines.length + " líneas detectadas" + (calc ? " (" + calc + " calculadas desde cuota)" : "") + provider + ".");
+      }
     } catch(e){
       setStatus("ai-status", "Error: " + e.message, true);
     }
@@ -266,5 +302,9 @@
   var btTab = document.querySelector('.tab[data-tab="backtest"]');
   if(btTab) btTab.addEventListener("click", function(){ if(!btMatches.length) loadBtMatches(); });
   el("ai-run").addEventListener("click", runAi);
+  el("ai-file").addEventListener("change", function(){
+    var f = el("ai-file").files && el("ai-file").files[0];
+    if(f) showAiPreview(f);
+  });
   loadBtCompetitions();
 })();
