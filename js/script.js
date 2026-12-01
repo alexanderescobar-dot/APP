@@ -44,6 +44,9 @@ function getTeam(prefix) {
     drawPct: played ? (draws / played) * 100 : 0,
     lossPct: played ? (losses / played) * 100 : 0,
     form,
+    elo: teamElo[prefix] ?? null,
+    windows: selectedWindows[prefix === "A" ? "home" : "away"]?.windows || null,
+    venueGames: selectedWindows[prefix === "A" ? "home" : "away"]?.venueGames ?? null,
     shots: num("shots" + prefix),
     corners: num("corners" + prefix),
     yc: num("yc" + prefix),
@@ -128,34 +131,24 @@ function addMarket(body, market, result, prob) {
   body.appendChild(tr);
 }
 
-function buildSummary(a, b, p1x2, gm, expCards, expShots, expCorners, matchInfo) {
-  var favorite = p1x2.home > p1x2.away ? a.name : b.name;
-  var diff = Math.abs(p1x2.home - p1x2.away);
+function buildSummary(a, b, analysis, matchInfo) {
+  var p = analysis.p1x2, g = analysis.goals, e = analysis.expected || {};
+  var favorite = p.home > p.away ? a.name : b.name;
+  var diff = Math.abs(p.home - p.away);
   var balance = diff < 8 ? "un partido equilibrado" : "una ventaja estimada para " + favorite;
   var matchLine = matchInfo ? (matchInfo.homeTeam.name + " (Local) vs " + matchInfo.awayTeam.name + " (Visitante). ") : "";
-  return matchLine + "El modelo estima " + balance + ". " +
-    "Goles esperados: " + fmt(gm.lambdaH,2) + " - " + fmt(gm.lambdaA,2) + " (total " + fmt(gm.expectedTotal,2) + "). " +
-    "BTTS Sí " + fmt(gm.bttsYes,1) + "%, Over 2.5 " + fmt(gm.over25,1) + "%. " +
-    "Totales estimados: tarjetas " + fmt(expCards,1) + ", tiros " + fmt(expShots,1) + ", córners " + fmt(expCorners,1) + ". " +
-    "Las métricas marcadas como estimadas usan promedios por competición y son editables. Estimación estadística, no garantía.";
+  var model = analysis.model?.name ? "Modelo: " + analysis.model.name + ". " : "";
+  var warn = (analysis.warnings || []).length ? " Avisos: " + analysis.warnings.join(" ") : "";
+  return matchLine + model + "El motor estima " + balance + ". " +
+    "Goles esperados: " + fmt(g.lambdaH,2) + " - " + fmt(g.lambdaA,2) + " (total " + fmt(g.expectedTotal,2) + "). " +
+    "BTTS Sí " + fmt(g.bttsYes,1) + "%, Over 2.5 " + fmt(g.over25,1) + "%. " +
+    "Totales estimados: tarjetas " + fmt(e.cards,1) + ", tiros " + fmt(e.shots,1) + ", córners " + fmt(e.corners,1) + ". " +
+    warn + " Estimación estadística, no garantía.";
 }
 
-function renderResult(a, b, matchInfo) {
-  if (a.wins + a.draws + a.losses > a.played || b.wins + b.draws + b.losses > b.played) {
-    alert("Revisa los datos: victorias + empates + derrotas no puede ser mayor que partidos jugados.");
-    return;
-  }
-  var p1x2 = calcProb1X2(a, b);
-  var gm = goalMarkets(a, b);
-  var lineCards = num("lineCards") ?? 3.5;
-  var lineShots = num("lineShots") ?? 24.5;
-  var lineCorners = num("lineCorners") ?? 9.5;
-  var expCards = (a.yc ?? 0) + (a.rc ?? 0) + (b.yc ?? 0) + (b.rc ?? 0);
-  var expShots = (a.shots ?? 0) + (b.shots ?? 0);
-  var expCorners = (a.corners ?? 0) + (b.corners ?? 0);
-  var cardsOU = poissonOverProb(Math.max(0.1, expCards), lineCards);
-  var shotsOU = poissonOverProb(Math.max(0.1, expShots), lineShots);
-  var cornersOU = poissonOverProb(Math.max(0.1, expCorners), lineCorners);
+function renderAnalysis(a, b, analysis, matchInfo) {
+  var p1x2 = analysis.p1x2;
+  var gm = analysis.goals;
 
   document.getElementById("thA").textContent = a.name + " (Local)";
   document.getElementById("thB").textContent = b.name + " (Visitante)";
@@ -168,22 +161,19 @@ function renderResult(a, b, matchInfo) {
 
   var mb = document.getElementById("markets-body");
   mb.innerHTML = "";
-  addMarket(mb, "Ambos marcan (BTTS)", "Sí", fmt(gm.bttsYes,1) + "%");
-  addMarket(mb, "Ambos marcan (BTTS)", "No", fmt(gm.bttsNo,1) + "%");
-  addMarket(mb, "Total goles", "Más de 1.5", fmt(gm.over15,1) + "%");
-  addMarket(mb, "Total goles", "Menos de 1.5", fmt(gm.under15,1) + "%");
-  addMarket(mb, "Total goles", "Más de 2.5", fmt(gm.over25,1) + "%");
-  addMarket(mb, "Total goles", "Menos de 2.5", fmt(gm.under25,1) + "%");
-  addMarket(mb, "Goles esperados", a.name + " / " + b.name + " / Total", fmt(gm.lambdaH,2) + " / " + fmt(gm.lambdaA,2) + " / " + fmt(gm.expectedTotal,2));
-  addMarket(mb, "Total tarjetas (est.)", "Esperado", fmt(expCards,2));
-  addMarket(mb, "Total tarjetas (línea " + fmt(lineCards,1) + ")", "Más de " + fmt(lineCards,1), fmt(cardsOU.over,1) + "%");
-  addMarket(mb, "Total tarjetas (línea " + fmt(lineCards,1) + ")", "Menos de " + fmt(lineCards,1), fmt(cardsOU.under,1) + "%");
-  addMarket(mb, "Total tiros (est.)", "Esperado", fmt(expShots,2));
-  addMarket(mb, "Total tiros (línea " + fmt(lineShots,1) + ")", "Más de " + fmt(lineShots,1), fmt(shotsOU.over,1) + "%");
-  addMarket(mb, "Total tiros (línea " + fmt(lineShots,1) + ")", "Menos de " + fmt(lineShots,1), fmt(shotsOU.under,1) + "%");
-  addMarket(mb, "Total córners (est.)", "Esperado", fmt(expCorners,2));
-  addMarket(mb, "Total córners (línea " + fmt(lineCorners,1) + ")", "Más de " + fmt(lineCorners,1), fmt(cornersOU.over,1) + "%");
-  addMarket(mb, "Total córners (línea " + fmt(lineCorners,1) + ")", "Menos de " + fmt(lineCorners,1), fmt(cornersOU.under,1) + "%");
+  (analysis.markets || []).forEach(function(m){
+    var prob = fmt(m.probability,1) + "%";
+    if (m.odds != null) prob += " · cuota " + fmt(m.odds,2);
+    if (m.fairProbability != null) prob += " · justa " + fmt(m.fairProbability,1) + "%";
+    if (m.ev != null) prob += " · EV " + (m.ev > 0 ? "+" : "") + fmt(m.ev,1) + "%";
+    addMarket(mb, m.group, m.option, prob);
+  });
+  if (!(analysis.markets || []).length) {
+    addMarket(mb, "Ambos marcan (BTTS)", "Sí", fmt(gm.bttsYes,1) + "%");
+    addMarket(mb, "Ambos marcan (BTTS)", "No", fmt(gm.bttsNo,1) + "%");
+    addMarket(mb, "Total goles", "Más de 2.5", fmt(gm.over25,1) + "%");
+    addMarket(mb, "Total goles", "Menos de 2.5", fmt(gm.under25,1) + "%");
+  }
 
   var body = document.getElementById("results-body");
   body.innerHTML = "";
@@ -193,13 +183,81 @@ function renderResult(a, b, matchInfo) {
   addRow(body, "% Empates", fmt(a.drawPct,1) + "%", fmt(b.drawPct,1) + "%");
   addRow(body, "% Derrotas", fmt(a.lossPct,1) + "%", fmt(b.lossPct,1) + "%");
   addRow(body, "Forma últimos 5", a.form.display + " (" + a.form.points + " pts)", b.form.display + " (" + b.form.points + " pts)");
+  addRow(body, "Elo", fmt(a.elo,0), fmt(b.elo,0));
+  addRow(body, "Muestra temporada", a.windows?.season?.played ?? a.played, b.windows?.season?.played ?? b.played);
+  addRow(body, "Muestra local/visitante", a.venueGames ?? "-", b.venueGames ?? "-");
   addRow(body, "Tiros promedio", fmt(a.shots), fmt(b.shots));
   addRow(body, "Córners promedio", fmt(a.corners), fmt(b.corners));
   addRow(body, "Tarjetas amarillas prom.", fmt(a.yc), fmt(b.yc));
   addRow(body, "Tarjetas rojas prom.", fmt(a.rc), fmt(b.rc));
 
-  document.getElementById("summary-text").textContent = buildSummary(a, b, p1x2, gm, expCards, expShots, expCorners, matchInfo);
+  document.getElementById("summary-text").textContent = buildSummary(a, b, analysis, matchInfo);
   document.getElementById("results").hidden = false;
+}
+
+var selectedWindows = { home: null, away: null };
+var selectedLeague = null;
+var selectedDefaults = null;
+var teamElo = { A: null, B: null };
+
+function readOdds() {
+  return {
+    home: num("oddHome"), draw: num("oddDraw"), away: num("oddAway"),
+    bttsYes: num("oddBttsYes"), bttsNo: num("oddBttsNo"),
+    over25: num("oddOver25"), under25: num("oddUnder25")
+  };
+}
+
+function teamPayload(t, role) {
+  var base = { played: t.played, wins: t.wins, draws: t.draws, losses: t.losses, gf: t.gf, ga: t.ga };
+  var saved = role === "home" ? selectedWindows.home : selectedWindows.away;
+  var windows = { season: base, last10: base, last5: base };
+  if (saved && saved.windows) {
+    windows.season = saved.windows.season || base;
+    windows.last10 = saved.windows.last10 || base;
+    windows[role] = saved.windows[role] || base;
+  } else {
+    windows[role] = base;
+  }
+  return {
+    name: t.name,
+    elo: t.elo,
+    played: t.played, wins: t.wins, draws: t.draws, losses: t.losses, gf: t.gf, ga: t.ga,
+    windows: windows,
+    counts: {
+      shots: t.shots, corners: t.corners, yellow: t.yc, red: t.rc,
+      cards: (t.yc || 0) + (t.rc || 0)
+    }
+  };
+}
+
+async function renderResult(a, b, matchInfo, providedAnalysis) {
+  if (a.wins + a.draws + a.losses > a.played || b.wins + b.draws + b.losses > b.played) {
+    alert("Revisa los datos: victorias + empates + derrotas no puede ser mayor que partidos jugados.");
+    return;
+  }
+  var analysis = providedAnalysis;
+  if (!analysis) {
+    try {
+      var data = await fetchJson("/api/calc/football", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          home: teamPayload(a, "home"),
+          away: teamPayload(b, "away"),
+          league: selectedLeague || { avgHomeGoals: 1.45, avgAwayGoals: 1.15, drawRate: 0.26 },
+          defaults: selectedDefaults || undefined,
+          lines: { cards: num("lineCards") ?? 3.5, shots: num("lineShots") ?? 24.5, corners: num("lineCorners") ?? 9.5 },
+          odds: readOdds()
+        })
+      });
+      analysis = data.analysis;
+    } catch (e) {
+      alert("No se pudo calcular con el motor central: " + e.message);
+      return;
+    }
+  }
+  renderAnalysis(a, b, analysis, matchInfo);
 }
 
 var currentMatches = [];
@@ -210,10 +268,10 @@ function setStatus(msg, isError) {
   el.className = "status" + (isError ? " error" : "");
 }
 
-async function fetchJson(url) {
+async function fetchJson(url, options) {
   var res;
   try {
-    res = await fetch(API_BASE + url);
+    res = await fetch(API_BASE + url, options);
   } catch (e) {
     throw new Error("No se pudo conectar al servidor local. Abre 'Iniciar FutbolStats.bat' o ejecuta 'npm.cmd start' en la carpeta APP.");
   }
@@ -308,6 +366,12 @@ async function selectMatch(matchId) {
   try {
     var comp = document.getElementById("competition-select").value; var data = await fetchJson("/api/match-analysis?matchId=" + encodeURIComponent(matchId) + "&competition=" + encodeURIComponent(comp));
     selectedMatch = data.match;
+    selectedWindows.home = data.home;
+    selectedWindows.away = data.away;
+    selectedLeague = data.league || null;
+    selectedDefaults = data.estimated || null;
+    teamElo.A = data.home?.elo ?? null;
+    teamElo.B = data.away?.elo ?? null;
     fillTeam("A", data.home, data.estimated?.home);
     fillTeam("B", data.away, data.estimated?.away);
     document.getElementById("labelA").textContent = "Local: " + data.home.name;
@@ -319,8 +383,8 @@ async function selectMatch(matchId) {
     box.innerHTML = "<strong>Partido seleccionado:</strong> " + data.home.name + " (Local) vs " + data.away.name + " (Visitante)<br>" +
       "<span class='hint' style='color:#bbf7d0'>Fecha: " + (isNaN(date)?selectedMatch.utcDate:date.toLocaleString()) +
       " · " + (selectedMatch.competition?.name || "") + "</span>" + estNote;
-    setStatus("Datos cargados. Puedes ajustar valores y calcular.");
-    renderResult(getTeam("A"), getTeam("B"), selectedMatch);
+    setStatus("Datos cargados con motor central. Puedes ajustar valores y calcular.");
+    await renderResult(getTeam("A"), getTeam("B"), selectedMatch, data.analysis);
   } catch (e) { setStatus("Error al cargar análisis: " + e.message, true); }
 }
 

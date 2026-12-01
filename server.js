@@ -2,6 +2,17 @@
 import dotenv from "dotenv";
 import path from "path";
 import { fileURLToPath } from "url";
+import {
+  footballProjection,
+  nbaProjection,
+  computeEloFromMatches,
+  evaluateFootballMatch,
+  evaluateNbaMatch,
+  aggregateEvaluations,
+  impliedProbability,
+  removeVig,
+  round
+} from "./engine.js";
 
 dotenv.config();
 
@@ -238,46 +249,233 @@ function parseFormRatio(formStr) {
   return max ? points / max : 0;
 }
 
-function computeTeamStatsFD(teamId, matches, teamName) {
-  const finished = (matches || []).filter(m => m.status === "FINISHED" || m.status === "AWARDED");
-  const last = finished.slice(-5);
-  let wins=0, draws=0, losses=0, gf=0, ga=0; const form = [];
-  for (const m of last) {
-    const isHome = m.homeTeam?.id === teamId;
-    const gFor = isHome ? m.score?.fullTime?.home : m.score?.fullTime?.away;
-    const gAgainst = isHome ? m.score?.fullTime?.away : m.score?.fullTime?.home;
-    if (gFor == null || gAgainst == null) continue;
-    gf += gFor; ga += gAgainst;
-    if (gFor > gAgainst) { wins++; form.push("G"); }
-    else if (gFor < gAgainst) { losses++; form.push("P"); }
-    else { draws++; form.push("E"); }
-  }
-  const played = wins + draws + losses;
-  return { name: teamName, played, wins, draws, losses, gf, ga, avgGF: played ? gf/played:0, avgGA: played ? ga/played:0, winPct: played ? wins/played*100:0, drawPct: played ? draws/played*100:0, lossPct: played ? losses/played*100:0, form: form.join("-") || "N/A", formRatio: parseFormRatio(form.join("-")), sourceMatches: played };
+function fdFinished(m) {
+  return ["FINISHED", "AWARDED"].includes(m.status) &&
+    m.score?.fullTime?.home != null && m.score?.fullTime?.away != null;
 }
 
-function computeTeamStatsAF(teamId, fixtures, teamName) {
-  const finished = (fixtures || []).filter(f => ["FT","AET","PEN"].includes(f.fixture?.status?.short)).sort((a,b)=> new Date(a.fixture.date)-new Date(b.fixture.date));
-  const last = finished.slice(-5);
-  let wins=0, draws=0, losses=0, gf=0, ga=0; const form = [];
-  for (const f of last) {
-    const isHome = f.teams?.home?.id === teamId;
-    const gFor = isHome ? f.goals?.home : f.goals?.away;
-    const gAgainst = isHome ? f.goals?.away : f.goals?.home;
+function afFinished(f) {
+  return ["FT", "AET", "PEN"].includes(f.fixture?.status?.short) &&
+    f.goals?.home != null && f.goals?.away != null;
+}
+
+function canonicalFD(m) {
+  return {
+    date: m.utcDate,
+    homeId: m.homeTeam?.id,
+    awayId: m.awayTeam?.id,
+    homeName: m.homeTeam?.name || m.homeTeam?.shortName,
+    awayName: m.awayTeam?.name || m.awayTeam?.shortName,
+    homeScore: m.score?.fullTime?.home,
+    awayScore: m.score?.fullTime?.away
+  };
+}
+
+function canonicalAF(f) {
+  return {
+    date: f.fixture?.date,
+    homeId: f.teams?.home?.id,
+    awayId: f.teams?.away?.id,
+    homeName: f.teams?.home?.name,
+    awayName: f.teams?.away?.name,
+    homeScore: f.goals?.home,
+    awayScore: f.goals?.away
+  };
+}
+
+function sortByDate(games) {
+  return [...(games || [])].sort((a, b) => new Date(a.date) - new Date(b.date));
+}
+
+function teamWindow(teamId, games) {
+  let played = 0, wins = 0, draws = 0, losses = 0, gf = 0, ga = 0;
+  const form = [];
+  for (const g of games) {
+    const isHome = String(g.homeId) === String(teamId);
+    const gFor = isHome ? g.homeScore : g.awayScore;
+    const gAgainst = isHome ? g.awayScore : g.homeScore;
     if (gFor == null || gAgainst == null) continue;
-    gf += gFor; ga += gAgainst;
+    played++; gf += gFor; ga += gAgainst;
     if (gFor > gAgainst) { wins++; form.push("G"); }
     else if (gFor < gAgainst) { losses++; form.push("P"); }
     else { draws++; form.push("E"); }
   }
-  const played = wins + draws + losses;
-  return { name: teamName, played, wins, draws, losses, gf, ga, avgGF: played ? gf/played:0, avgGA: played ? ga/played:0, winPct: played ? wins/played*100:0, drawPct: played ? draws/played*100:0, lossPct: played ? losses/played*100:0, form: form.join("-") || "N/A", formRatio: parseFormRatio(form.join("-")), sourceMatches: played };
+  return { played, wins, draws, losses, gf, ga, form: form.join("-") || "N/A" };
+}
+
+/**
+ * Construye las ventanas ponderadas que consume el motor central:
+ * temporada completa, últimos 10, últimos 5 y rendimiento en la condición del partido.
+ */
+function buildTeamStats(teamId, games, teamName, venueRole) {
+  const ordered = sortByDate((games || []).filter(g => g.homeScore != null && g.awayScore != null));
+  const season = teamWindow(teamId, ordered);
+  const last10 = teamWindow(teamId, ordered.slice(-10));
+  const last5 = teamWindow(teamId, ordered.slice(-5));
+  const role = venueRole === "away" ? "away" : "home";
+  const venueGames = ordered.filter(g => String(role === "away" ? g.awayId : g.homeId) === String(teamId));
+  const venue = teamWindow(teamId, venueGames);
+  const base = last5;
+  return {
+    name: teamName,
+    played: base.played,
+    wins: base.wins,
+    draws: base.draws,
+    losses: base.losses,
+    gf: base.gf,
+    ga: base.ga,
+    avgGF: base.played ? base.gf / base.played : 0,
+    avgGA: base.played ? base.ga / base.played : 0,
+    winPct: base.played ? base.wins / base.played * 100 : 0,
+    drawPct: base.played ? base.draws / base.played * 100 : 0,
+    lossPct: base.played ? base.losses / base.played * 100 : 0,
+    form: base.form,
+    formRatio: parseFormRatio(base.form),
+    windows: { season, last10, last5, [role]: venue },
+    venueRole: role,
+    venueGames: venue.played,
+    sourceMatches: season.played,
+    matchDates: { from: ordered[0]?.date || null, to: ordered[ordered.length - 1]?.date || null }
+  };
+}
+
+function leagueBaseline(games) {
+  let n = 0, homeGoals = 0, awayGoals = 0, draws = 0;
+  for (const g of games || []) {
+    if (g.homeScore == null || g.awayScore == null) continue;
+    n++;
+    homeGoals += g.homeScore;
+    awayGoals += g.awayScore;
+    if (g.homeScore === g.awayScore) draws++;
+  }
+  return {
+    matches: n,
+    avgHomeGoals: n ? homeGoals / n : 1.45,
+    avgAwayGoals: n ? awayGoals / n : 1.15,
+    drawRate: n ? draws / n : 0.26,
+    eloHomeAdvantage: 60
+  };
+}
+
+function eloFromGames(games) {
+  const { ratings } = computeEloFromMatches(
+    (games || []).map(g => ({
+      homeId: g.homeId,
+      awayId: g.awayId,
+      homeScore: g.homeScore,
+      awayScore: g.awayScore,
+      date: g.date
+    })),
+    { k: 20, homeAdvantage: 60, base: 1500 }
+  );
+  return ratings;
+}
+
+function applyCounts(team, defaults) {
+  const d = defaults || {};
+  const yellow = Number(team.counts?.yellow ?? d.yellow ?? 2.0);
+  const red = Number(team.counts?.red ?? d.red ?? 0.1);
+  return {
+    ...team,
+    counts: {
+      shots: Number(team.counts?.shots ?? d.shots ?? 12.8),
+      corners: Number(team.counts?.corners ?? d.corners ?? 5.0),
+      yellow,
+      red,
+      cards: Number(team.counts?.cards ?? (yellow + red)),
+      shotsDispersion: team.counts?.shotsDispersion,
+      cornersDispersion: team.counts?.cornersDispersion,
+      cardsDispersion: team.counts?.cardsDispersion
+    }
+  };
+}
+
+function emptyOdds() { return {}; }
+
+function attachElo(team, ratings) {
+  const rating = ratings?.get(String(team.id));
+  return { ...team, elo: Number.isFinite(rating) ? rating : 1500 };
+}
+
+function buildFootballAnalysis(a, b, defaults, lines, context = {}) {
+  const league = context.league || { avgHomeGoals: 1.45, avgAwayGoals: 1.15, drawRate: 0.26, eloHomeAdvantage: 60 };
+  const home = applyCounts(a, defaults);
+  const away = applyCounts(b, defaults);
+  const projection = footballProjection({
+    home,
+    away,
+    league,
+    lines: lines || {},
+    odds: context.odds || emptyOdds(),
+    options: {
+      eloWeight: context.eloWeight ?? 0.30,
+      rho: context.rho,
+      weights: context.weights
+    }
+  });
+  const p = projection.probabilities;
+  const p1x2 = { home: p.home * 100, draw: p.draw * 100, away: p.away * 100 };
+  const goals = {
+    lambdaH: projection.expected.homeGoals,
+    lambdaA: projection.expected.awayGoals,
+    expectedTotal: projection.expected.totalGoals,
+    bttsYes: p.bttsYes * 100,
+    bttsNo: p.bttsNo * 100,
+    over15: p.over15 * 100,
+    under15: p.under15 * 100,
+    over25: p.over25 * 100,
+    under25: p.under25 * 100,
+    over35: p.over35 * 100,
+    under35: p.under35 * 100
+  };
+  const counts = {};
+  for (const key of ["cards", "shots", "corners"]) {
+    const c = projection.counts[key];
+    if (!c) continue;
+    counts[key] = {
+      line: c.line,
+      expected: c.expected,
+      over: c.over * 100,
+      under: c.under * 100,
+      model: c.model
+    };
+  }
+  return {
+    p1x2,
+    goals,
+    counts,
+    expected: {
+      homeGoals: projection.expected.homeGoals,
+      awayGoals: projection.expected.awayGoals,
+      totalGoals: projection.expected.totalGoals,
+      cards: projection.expected.cards,
+      shots: projection.expected.shots,
+      corners: projection.expected.corners
+    },
+    elo: projection.elo,
+    league: projection.league,
+    model: projection.model,
+    markets: projection.markets,
+    valueBets: projection.valueBets,
+    warnings: projection.warnings,
+    projection,
+    names: { home: a.name, away: b.name }
+  };
+}
+
+function statsFromCanonical(teamId, games, teamName, venueRole) {
+  return buildTeamStats(teamId, (games || []).filter(g => g.homeScore != null && g.awayScore != null), teamName, venueRole);
 }
 
 app.get("/api/match-analysis", async (req, res) => {
   try {
     const { matchId, competition } = req.query;
     if (!matchId) return res.status(400).json({ error: "matchId requerido" });
+    const lines = {
+      cards: Number(req.query.cards) || 3.5,
+      shots: Number(req.query.shots) || 24.5,
+      corners: Number(req.query.corners) || 9.5
+    };
 
     if (competition === "LIGAPRO") {
       if (!ensureAF(res)) return;
@@ -286,16 +484,21 @@ app.get("/api/match-analysis", async (req, res) => {
       if (!f) return res.status(404).json({ error: "Partido no encontrado en API-Football" });
       const homeId = f.teams?.home?.id; const awayId = f.teams?.away?.id;
       const homeName = f.teams?.home?.name || "Local"; const awayName = f.teams?.away?.name || "Visitante";
-      const [homeFx, awayFx] = await Promise.all([
-        af(`/fixtures?team=${homeId}&league=${AF_LIGAPRO_ID}&season=${AF_LIGAPRO_SEASON}&from=2024-01-01&to=2024-12-31`),
-        af(`/fixtures?team=${awayId}&league=${AF_LIGAPRO_ID}&season=${AF_LIGAPRO_SEASON}&from=2024-01-01&to=2024-12-31`)
-      ]);
-      const home = computeTeamStatsAF(homeId, homeFx.response || [], homeName);
-      const away = computeTeamStatsAF(awayId, awayFx.response || [], awayName);
+      const seasonData = await af(`/fixtures?league=${AF_LIGAPRO_ID}&season=${AF_LIGAPRO_SEASON}`);
+      const games = (seasonData.response || []).filter(afFinished).map(canonicalAF);
+      const home = statsFromCanonical(homeId, games, homeName, "home");
+      const away = statsFromCanonical(awayId, games, awayName, "away");
+      const ratings = eloFromGames(games);
+      home.elo = ratings.get(String(homeId)) || 1500;
+      away.elo = ratings.get(String(awayId)) || 1500;
+      const league = leagueBaseline(games);
       const defaults = getDefaults("LIGAPRO");
+      const analysis = buildFootballAnalysis(home, away, defaults, lines, { league });
       return res.json({
         match: { id: f.fixture?.id, utcDate: f.fixture?.date, status: f.fixture?.status?.short, venue: f.fixture?.venue?.name, competition: { name: "LigaPro Serie A", code: "LIGAPRO" }, homeTeam: { id: homeId, name: homeName, crest: f.teams?.home?.logo }, awayTeam: { id: awayId, name: awayName, crest: f.teams?.away?.logo } },
-        home, away,
+        home, away, league, lines,
+        analysis,
+        projection: analysis.projection,
         estimated: { source: "estimated", competitionCode: "LIGAPRO", note: "Valores estimados por promedio de competición. Editables manualmente.", home: { ...defaults }, away: { ...defaults } }
       });
     }
@@ -308,19 +511,104 @@ app.get("/api/match-analysis", async (req, res) => {
     const homeName = m.homeTeam?.name || m.homeTeam?.shortName || "Local";
     const awayName = m.awayTeam?.name || m.awayTeam?.shortName || "Visitante";
     if (!comp || !homeId || !awayId) return res.status(404).json({ error: "No se pudo resolver el partido" });
-    const [homeData, awayData] = await Promise.all([
-      fd(`/teams/${homeId}/matches?competitions=${encodeURIComponent(comp)}&status=FINISHED&limit=20`),
-      fd(`/teams/${awayId}/matches?competitions=${encodeURIComponent(comp)}&status=FINISHED&limit=20`)
-    ]);
-    const home = computeTeamStatsFD(homeId, homeData.matches || [], homeName);
-    const away = computeTeamStatsFD(awayId, awayData.matches || [], awayName);
+
+    // Contexto de liga: todos los partidos de la temporada permiten calcular
+    // promedios de competición, ventanas temporada/10/5 y Elo real.
+    const seasonYear = m.season?.startDate ? new Date(m.season.startDate).getFullYear() : new Date(m.utcDate).getFullYear();
+    let games = [];
+    try {
+      const seasonData = await fd(`/competitions/${encodeURIComponent(comp)}/matches?season=${seasonYear}`);
+      games = (seasonData.matches || []).filter(fdFinished).map(canonicalFD);
+    } catch (_) { /* fallback abajo */ }
+    if (games.length < 10) {
+      const [homeData, awayData] = await Promise.all([
+        fd(`/teams/${homeId}/matches?competitions=${encodeURIComponent(comp)}&status=FINISHED&limit=50`),
+        fd(`/teams/${awayId}/matches?competitions=${encodeURIComponent(comp)}&status=FINISHED&limit=50`)
+      ]);
+      const byKey = new Map();
+      for (const mm of [...(homeData.matches || []), ...(awayData.matches || [])]) {
+        if (fdFinished(mm)) byKey.set(mm.id, canonicalFD(mm));
+      }
+      games = [...byKey.values()];
+    }
+    const home = statsFromCanonical(homeId, games, homeName, "home");
+    const away = statsFromCanonical(awayId, games, awayName, "away");
+    const ratings = eloFromGames(games);
+    home.elo = ratings.get(String(homeId)) || 1500;
+    away.elo = ratings.get(String(awayId)) || 1500;
+    const league = leagueBaseline(games);
     const defaults = getDefaults(m.competition?.code);
+    const analysis = buildFootballAnalysis(home, away, defaults, lines, { league });
     res.json({
       match: { id: m.id, utcDate: m.utcDate, status: m.status, venue: m.venue, competition: m.competition, homeTeam: m.homeTeam, awayTeam: m.awayTeam },
-      home, away,
+      home, away, league, lines,
+      analysis,
+      projection: analysis.projection,
       estimated: { source: "estimated", competitionCode: m.competition?.code || "DEFAULT", note: "Valores estimados por promedio de competición. Editables manualmente.", home: { ...defaults }, away: { ...defaults } }
     });
   } catch (e) { res.status(e.status || 500).json({ error: e.message, details: e.details }); }
+});
+
+function windowFromStats(t) {
+  return {
+    played: Number(t.played) || 0,
+    wins: Number(t.wins) || 0,
+    draws: Number(t.draws) || 0,
+    losses: Number(t.losses) || 0,
+    gf: Number(t.gf) || 0,
+    ga: Number(t.ga) || 0
+  };
+}
+
+function normalizeTeamPayload(t = {}, role = "home") {
+  const base = windowFromStats(t);
+  const windows = t.windows || {};
+  return {
+    ...t,
+    windows: {
+      season: windows.season || base,
+      last10: windows.last10 || base,
+      last5: windows.last5 || base,
+      [role]: windows[role] || base
+    }
+  };
+}
+
+app.post("/api/calc/football", (req, res) => {
+  try {
+    const body = req.body || {};
+    const home = normalizeTeamPayload(body.home || {}, "home");
+    const away = normalizeTeamPayload(body.away || {}, "away");
+    const defaults = body.defaults || getDefaults(body.competition || "DEFAULT");
+    const lines = {
+      cards: Number(body.lines?.cards) || 3.5,
+      shots: Number(body.lines?.shots) || 24.5,
+      corners: Number(body.lines?.corners) || 9.5
+    };
+    const analysis = buildFootballAnalysis(home, away, defaults, lines, {
+      league: body.league,
+      odds: body.odds || {},
+      eloWeight: body.options?.eloWeight
+    });
+    res.json({ analysis, projection: analysis.projection });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.post("/api/calc/nba", (req, res) => {
+  try {
+    const body = req.body || {};
+    const home = normalizeTeamPayload(body.home || {}, "home");
+    const away = normalizeTeamPayload(body.away || {}, "away");
+    const projection = nbaProjection({
+      home,
+      away,
+      league: body.league || {},
+      lines: body.lines || {},
+      odds: body.odds || {},
+      options: body.options || {}
+    });
+    res.json({ projection });
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 const ESPN_BASE = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba";
@@ -477,33 +765,114 @@ function avgOr(values, fallback) {
   return valid.length ? valid.reduce((a, b) => a + b, 0) / valid.length : fallback;
 }
 
-function computeEspnTeamStats(teamId, events, teamName, boxes = []) {
-  const games = (events || []).filter(e => e.completed && (String(e.home?.id) === String(teamId) || String(e.away?.id) === String(teamId))).slice(-5);
-  let wins = 0, losses = 0, pf = 0, pa = 0; const form = [];
+function nbaWindow(teamId, games) {
+  let played = 0, wins = 0, losses = 0, pf = 0, pa = 0;
   for (const g of games) {
-    const isHome = String(g.home?.id) === String(teamId);
-    const ptsFor = isHome ? g.scoreHome : g.scoreAway;
-    const ptsAgainst = isHome ? g.scoreAway : g.scoreHome;
+    const isHome = String(g.homeId) === String(teamId);
+    const ptsFor = isHome ? g.homeScore : g.awayScore;
+    const ptsAgainst = isHome ? g.awayScore : g.homeScore;
     if (ptsFor == null || ptsAgainst == null) continue;
-    pf += ptsFor; pa += ptsAgainst;
-    if (ptsFor > ptsAgainst) { wins++; form.push("G"); }
-    else { losses++; form.push("P"); }
+    played++; pf += ptsFor; pa += ptsAgainst;
+    if (ptsFor > ptsAgainst) wins++; else losses++;
   }
-  const played = wins + losses;
-  const mine = boxes.filter(b => String(b.teamId) === String(teamId));
   return {
-    name: teamName, played, wins, losses, draws: 0, pf, pa,
-    avgPF: played ? pf / played : NBA_DEFAULTS.pointsFor,
-    avgPA: played ? pa / played : NBA_DEFAULTS.pointsAgainst,
-    winPct: played ? (wins / played) * 100 : 50,
-    form: form.join("-") || "N/A",
-    sourceMatches: played,
+    played, wins, losses,
+    pf,
+    pa,
+    avgPF: played ? pf / played : null,
+    avgPA: played ? pa / played : null
+  };
+}
+
+function computeEspnTeamStats(teamId, events, teamName, boxes = [], venueRole) {
+  const games = sortByDate((events || [])
+    .filter(e => e.completed && e.scoreHome != null && e.scoreAway != null &&
+      (String(e.home?.id) === String(teamId) || String(e.away?.id) === String(teamId)))
+    .map(e => ({
+      date: e.date,
+      homeId: e.home?.id,
+      awayId: e.away?.id,
+      homeScore: e.scoreHome,
+      awayScore: e.scoreAway
+    })));
+  const season = nbaWindow(teamId, games);
+  const last10 = nbaWindow(teamId, games.slice(-10));
+  const last5 = nbaWindow(teamId, games.slice(-5));
+  const role = venueRole === "away" ? "away" : "home";
+  const venueGames = games.filter(g => String(role === "away" ? g.awayId : g.homeId) === String(teamId));
+  const venue = nbaWindow(teamId, venueGames);
+  const base = last5;
+  const mine = (boxes || []).filter(b => b && String(b.teamId) === String(teamId));
+  return {
+    name: teamName,
+    played: base.played,
+    wins: base.wins,
+    losses: base.losses,
+    draws: 0,
+    pf: base.pf,
+    pa: base.pa,
+    avgPF: base.avgPF ?? NBA_DEFAULTS.pointsFor,
+    avgPA: base.avgPA ?? NBA_DEFAULTS.pointsAgainst,
+    winPct: base.played ? (base.wins / base.played) * 100 : 50,
+    form: base.played ? games.slice(-5).map(g => nbaWindow(teamId, [g]).wins ? "G" : "P").join("-") : "N/A",
+    windows: { season, last10, last5, [role]: venue },
+    venueRole: role,
+    venueGames: venue.played,
+    sourceMatches: season.played,
     threePT: avgOr(mine.map(b => b.threePT), NBA_DEFAULTS.threePT),
     steals: avgOr(mine.map(b => b.steals), NBA_DEFAULTS.steals),
     rebounds: avgOr(mine.map(b => b.rebounds), NBA_DEFAULTS.rebounds),
     assists: avgOr(mine.map(b => b.assists), NBA_DEFAULTS.assists),
     statsSource: mine.length ? "real" : "estimated"
   };
+}
+
+function nbaLeagueContext(events) {
+  const games = (events || []).filter(e => e.completed && e.scoreHome != null && e.scoreAway != null);
+  if (!games.length) {
+    return { avgPoints: 114, homeCourt: 3.0, marginSd: 11.5, totalSd: 17.0, eloHomeAdvantage: 100, matches: 0 };
+  }
+  let points = 0, margins = 0, homeDiff = 0;
+  const marginList = [], totalList = [];
+  for (const g of games) {
+    const total = g.scoreHome + g.scoreAway;
+    const margin = g.scoreHome - g.scoreAway;
+    points += total;
+    homeDiff += margin;
+    margins += margin;
+    marginList.push(margin);
+    totalList.push(total);
+  }
+  const n = games.length;
+  const meanMargin = margins / n;
+  const sd = list => {
+    if (list.length < 2) return 0;
+    const m = list.reduce((a, b) => a + b, 0) / list.length;
+    return Math.sqrt(list.reduce((a, b) => a + (b - m) ** 2, 0) / (list.length - 1));
+  };
+  return {
+    avgPoints: points / (2 * n),
+    homeCourt: homeDiff / n,
+    marginSd: sd(marginList) || 11.5,
+    totalSd: sd(totalList) || 17.0,
+    eloHomeAdvantage: 100,
+    matches: n
+  };
+}
+
+function nbaEloFromEvents(events) {
+  const { ratings } = computeEloFromMatches(
+    (events || []).filter(e => e.completed && e.scoreHome != null && e.scoreAway != null)
+      .map(e => ({
+        homeId: e.home?.id,
+        awayId: e.away?.id,
+        homeScore: e.scoreHome,
+        awayScore: e.scoreAway,
+        date: e.date
+      })),
+    { k: 20, homeAdvantage: 100, base: 1500 }
+  );
+  return ratings;
 }
 
 app.get("/api/nba/games", async (req, res) => {
@@ -527,19 +896,25 @@ app.get("/api/nba/game-analysis", async (req, res) => {
     const g = events.find(e => String(e.id) === String(eventId));
     if (!g) return res.status(404).json({ error: "Juego NBA no encontrado" });
     const prior = events.filter(e => e.completed && new Date(e.date) < new Date(g.date));
-    const lastFor = id => prior.filter(e => String(e.home?.id) === String(id) || String(e.away?.id) === String(id)).slice(-5);
-    const homeLast = lastFor(g.home.id);
-    const awayLast = lastFor(g.away.id);
+    const priorFor = id => prior.filter(e => String(e.home?.id) === String(id) || String(e.away?.id) === String(id));
+    const homePrior = priorFor(g.home.id);
+    const awayPrior = priorFor(g.away.id);
     const boxes = await Promise.all([
-      ...homeLast.map(e => espnBoxStats(e.id, g.home.id)),
-      ...awayLast.map(e => espnBoxStats(e.id, g.away.id))
+      ...homePrior.slice(-5).map(e => espnBoxStats(e.id, g.home.id)),
+      ...awayPrior.slice(-5).map(e => espnBoxStats(e.id, g.away.id))
     ]);
-    const home = computeEspnTeamStats(g.home.id, homeLast, g.home.name, boxes);
-    const away = computeEspnTeamStats(g.away.id, awayLast, g.away.name, boxes);
+    const home = computeEspnTeamStats(g.home.id, homePrior, g.home.name, boxes, "home");
+    const away = computeEspnTeamStats(g.away.id, awayPrior, g.away.name, boxes, "away");
+    const league = nbaLeagueContext(prior);
+    const ratings = nbaEloFromEvents(prior);
+    home.elo = ratings.get(String(g.home.id)) || 1500;
+    away.elo = ratings.get(String(g.away.id)) || 1500;
+    const projection = nbaProjection({ home, away, league, lines: {}, odds: {} });
     const real = home.statsSource === "real" && away.statsSource === "real";
     res.json({
       game: { id: g.id, utcDate: g.date, status: g.state, competition: { name: "NBA", code: "NBA" }, homeTeam: g.home, awayTeam: g.away },
-      home, away,
+      home, away, league,
+      projection,
       estimated: {
         source: real ? "real" : "estimated",
         note: real
@@ -554,130 +929,7 @@ app.get("/api/nba/game-analysis", async (req, res) => {
 
 function clampB(n, min, max) { return Math.max(min, Math.min(max, n)); }
 
-function poissonB(k, lambda) {
-  if (lambda <= 0) return k === 0 ? 1 : 0;
-  let p = Math.exp(-lambda);
-  for (let i = 1; i <= k; i++) p *= lambda / i;
-  return p;
-}
-
-function footballModel(a, b) {
-  const gdA = clampB((a.avgGF - a.avgGA + 3) / 6, 0, 1);
-  const gdB = clampB((b.avgGF - b.avgGA + 3) / 6, 0, 1);
-  const sa = (a.played ? a.wins / a.played : 0) * 0.45 + gdA * 0.35 + (a.played ? (a.wins * 3 + a.draws) / (a.played * 3) : 0) * 0.20;
-  const sb = (b.played ? b.wins / b.played : 0) * 0.45 + gdB * 0.35 + (b.played ? (b.wins * 3 + b.draws) / (b.played * 3) : 0) * 0.20;
-  const sh = sa + 0.03;
-  const drawProb = clampB(((a.played ? a.draws / a.played : 0) + (b.played ? b.draws / b.played : 0)) / 2 * 100, 18, 35);
-  const remaining = 100 - drawProb;
-  const total = sh + sb || 1;
-  const home = remaining * (sh / total);
-  const away = remaining - home;
-  const sum = home + drawProb + away;
-  return { home: home / sum * 100, draw: drawProb / sum * 100, away: away / sum * 100 };
-}
-
-function goalModelB(a, b) {
-  const lh = Math.max(0.05, a.avgGF * 0.7 + b.avgGA * 0.3);
-  const la = Math.max(0.05, b.avgGF * 0.7 + a.avgGA * 0.3);
-  const ph = [], pa = [];
-  for (let i = 0; i <= 10; i++) { ph.push(poissonB(i, lh)); pa.push(poissonB(i, la)); }
-  let btts = 0, under25 = 0;
-  for (let h = 0; h <= 10; h++) {
-    for (let aw = 0; aw <= 10; aw++) {
-      const p = ph[h] * pa[aw];
-      if (h >= 1 && aw >= 1) btts += p;
-      if (h + aw <= 2) under25 += p;
-    }
-  }
-  return { bttsYes: btts * 100, over25: (1 - under25) * 100 };
-}
-
-function normalCdfB(x) {
-  const z = Math.abs(x) / Math.sqrt(2);
-  const t = 1 / (1 + 0.3275911 * z);
-  const erf = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-z * z);
-  return 0.5 * (1 + (x < 0 ? -erf : erf));
-}
-
-function nbaModel(a, b) {
-  const expHome = (a.avgPF + b.avgPA) / 2;
-  const expAway = (b.avgPF + a.avgPA) / 2;
-  const homeWin = clampB(normalCdfB((expHome - expAway) / 12) * 100, 1, 99);
-  return { expHome, expAway, total: expHome + expAway, homeWin, awayWin: 100 - homeWin };
-}
-
 /* ---------- Reconstrucción de un partido ya jugado ---------- */
-
-function strengthExact(t) {
-  const gd = clampB((t.avgGF - t.avgGA + 3) / 6, 0, 1);
-  const win = t.played ? t.wins / t.played : 0;
-  return win * 0.45 + gd * 0.35 + (t.formRatio || 0) * 0.20;
-}
-
-function calc1X2Exact(a, b) {
-  const sa = strengthExact(a) + 0.03;
-  const sb = strengthExact(b);
-  const avgDraw = ((a.played ? a.draws / a.played : 0) + (b.played ? b.draws / b.played : 0)) / 2;
-  const drawProb = clampB(avgDraw * 100, 18, 35);
-  const remaining = 100 - drawProb;
-  const total = sa + sb || 1;
-  const homeProb = remaining * (sa / total);
-  const awayProb = remaining - homeProb;
-  const sum = homeProb + drawProb + awayProb;
-  return { home: homeProb / sum * 100, draw: drawProb / sum * 100, away: awayProb / sum * 100 };
-}
-
-function poissonOverExact(lambda, line) {
-  const threshold = Math.floor(line);
-  let cum = 0;
-  for (let k = 0; k <= threshold; k++) cum += poissonB(k, lambda);
-  return { over: (1 - cum) * 100, under: cum * 100 };
-}
-
-function goalMarketsExact(a, b) {
-  const lambdaH = Math.max(0.05, a.avgGF * 0.7 + b.avgGA * 0.3);
-  const lambdaA = Math.max(0.05, b.avgGF * 0.7 + a.avgGA * 0.3);
-  const maxGoals = 10;
-  const pH = [], pA = [];
-  for (let i = 0; i <= maxGoals; i++) { pH.push(poissonB(i, lambdaH)); pA.push(poissonB(i, lambdaA)); }
-  const totalDist = Array(21).fill(0);
-  let bttsYes = 0;
-  for (let h = 0; h <= maxGoals; h++) {
-    for (let aw = 0; aw <= maxGoals; aw++) {
-      const p = pH[h] * pA[aw];
-      const t = h + aw;
-      if (t <= 20) totalDist[t] += p;
-      if (h >= 1 && aw >= 1) bttsYes += p;
-    }
-  }
-  let under15 = 0, under25 = 0;
-  for (let t = 0; t <= 20; t++) {
-    if (t <= 1) under15 += totalDist[t];
-    if (t <= 2) under25 += totalDist[t];
-  }
-  return {
-    lambdaH, lambdaA, expectedTotal: lambdaH + lambdaA,
-    bttsYes: bttsYes * 100, bttsNo: (1 - bttsYes) * 100,
-    over15: (1 - under15) * 100, under15: under15 * 100,
-    over25: (1 - under25) * 100, under25: under25 * 100
-  };
-}
-
-function buildFootballAnalysis(a, b, defaults, lines) {
-  const p1x2 = calc1X2Exact(a, b);
-  const goals = goalMarketsExact(a, b);
-  const est = {
-    shots: defaults?.shots ?? 12.8, corners: defaults?.corners ?? 5.0,
-    yellow: defaults?.yellow ?? 2.0, red: defaults?.red ?? 0.10
-  };
-  const expCards = est.yellow * 2 + est.red * 2;
-  const expShots = est.shots * 2;
-  const expCorners = est.corners * 2;
-  const cards = { line: lines.cards, expected: expCards, ...poissonOverExact(Math.max(0.1, expCards), lines.cards) };
-  const shots = { line: lines.shots, expected: expShots, ...poissonOverExact(Math.max(0.1, expShots), lines.shots) };
-  const corners = { line: lines.corners, expected: expCorners, ...poissonOverExact(Math.max(0.1, expCorners), lines.corners) };
-  return { p1x2, goals, counts: { cards, shots, corners }, expected: { homeGoals: goals.lambdaH, awayGoals: goals.lambdaA, totalGoals: goals.expectedTotal, cards: expCards, shots: expShots, corners: expCorners } };
-}
 
 function makeHRow(group, code, option, probability, actualText, actualCode, pickCode) {
   const n = Number(probability);
@@ -759,20 +1011,23 @@ function buildFootballRows(analysis, actual, stats) {
   return { rows, picks, actuals };
 }
 
-function buildNbaRows(home, away, model, actualScores) {
+function buildNbaRows(home, away, projection, actualScores) {
   const hg = actualScores?.home, ag = actualScores?.away;
-  if (hg == null || ag == null) return { rows: [], picks: {}, actuals: {}, expected: {}, totals: {} };
+  if (hg == null || ag == null) return { rows: [], picks: {}, actuals: {}, expected: {}, totals: {}, metrics: null };
   const actualWinner = hg > ag ? "HOME" : "AWAY";
-  const picks = { WINNER: model.homeWin >= 50 ? "HOME" : "AWAY" };
+  const homeWin = projection.probabilities.homeWin * 100;
+  const awayWin = projection.probabilities.awayWin * 100;
+  const picks = { WINNER: homeWin >= awayWin ? "HOME" : "AWAY" };
   const actuals = { WINNER: actualWinner };
   const rows = [
-    makeHRow("WINNER", "HOME", "Gana " + (home.name || "local"), model.homeWin, actualWinner === "HOME" ? "Ganó local" : "Ganó visitante", actualWinner, picks.WINNER),
-    makeHRow("WINNER", "AWAY", "Gana " + (away.name || "visitante"), model.awayWin, actualWinner === "HOME" ? "Ganó local" : "Ganó visitante", actualWinner, picks.WINNER)
+    makeHRow("WINNER", "HOME", "Gana " + (home.name || "local"), homeWin, actualWinner === "HOME" ? "Ganó local" : "Ganó visitante", actualWinner, picks.WINNER),
+    makeHRow("WINNER", "AWAY", "Gana " + (away.name || "visitante"), awayWin, actualWinner === "HOME" ? "Ganó local" : "Ganó visitante", actualWinner, picks.WINNER)
   ];
   return {
     rows, picks, actuals,
-    expected: { PTS: model.total },
-    totals: { PTS: hg + ag }
+    expected: { PTS: projection.expected.total },
+    totals: { PTS: hg + ag },
+    metrics: evaluateNbaMatch(projection, actualScores)
   };
 }
 
@@ -783,22 +1038,29 @@ async function backtestNbaMatch(req, res) {
   const g = events.find(e => String(e.id) === String(matchId));
   if (!g) return res.status(404).json({ error: "Juego NBA no encontrado en el rango cargado" });
   const prior = events.filter(e => e.completed && new Date(e.date) < new Date(g.date));
-  const lastFor = id => prior.filter(e => String(e.home?.id) === String(id) || String(e.away?.id) === String(id)).slice(-5);
-  const home = computeEspnTeamStats(g.home.id, lastFor(g.home.id), g.home.name, []);
-  const away = computeEspnTeamStats(g.away.id, lastFor(g.away.id), g.away.name, []);
-  const model = nbaModel(home, away);
-  const built = buildNbaRows(home, away, model, { home: g.scoreHome, away: g.scoreAway });
+  const priorFor = id => prior.filter(e => String(e.home?.id) === String(id) || String(e.away?.id) === String(id));
+  const home = computeEspnTeamStats(g.home.id, priorFor(g.home.id), g.home.name, [], "home");
+  const away = computeEspnTeamStats(g.away.id, priorFor(g.away.id), g.away.name, [], "away");
+  const league = nbaLeagueContext(prior);
+  const ratings = nbaEloFromEvents(prior);
+  home.elo = ratings.get(String(g.home.id)) || 1500;
+  away.elo = ratings.get(String(g.away.id)) || 1500;
+  const projection = nbaProjection({ home, away, league, lines: {}, odds: {} });
+  const built = buildNbaRows(home, away, projection, { home: g.scoreHome, away: g.scoreAway });
+  const summary = summarizeBacktest(built.rows, built.picks, built.actuals);
+  summary.metrics = aggregateEvaluations([built.metrics]);
   return res.json({
     sport: "nba",
     match: { id: g.id, utcDate: g.date, status: "FINISHED", competition: { name: "NBA", code: "NBA" }, homeTeam: g.home, awayTeam: g.away },
-    home, away,
-    analysis: { model, expected: built.expected, picks: built.picks },
+    home, away, league,
+    analysis: { model: projection.model, expected: built.expected, picks: built.picks, projection },
     actual: { home: g.scoreHome, away: g.scoreAway, totals: built.totals },
     actualStats: { source: "ESPN" },
     rows: built.rows,
     picks: built.picks,
-    summary: summarizeBacktest(built.rows, built.picks, built.actuals),
-    note: "Reconstruido solo con juegos anteriores al partido. Se muestra el ganador y el marcador final real."
+    metrics: summary.metrics,
+    summary,
+    note: "Reconstruido solo con juegos anteriores al partido usando el motor central (ventanas 5/10/temporada, local/visitante y Elo)."
   });
 }
 
@@ -811,6 +1073,13 @@ app.get("/api/backtest/match", async (req, res) => {
     if (!matchId) return res.status(400).json({ error: "matchId requerido" });
     let matchInfo, home, away, compCode, actual;
 
+    const lines = {
+      cards: Number(req.query.cards) || 3.5,
+      shots: Number(req.query.shots) || 24.5,
+      corners: Number(req.query.corners) || 9.5
+    };
+    let games = [];
+
     if (competition === "LIGAPRO") {
       if (!ensureAF(res)) return;
       const fx = await af(`/fixtures?id=${encodeURIComponent(matchId)}`);
@@ -819,16 +1088,11 @@ app.get("/api/backtest/match", async (req, res) => {
       const matchDate = new Date(f.fixture?.date);
       const hid = f.teams?.home?.id, aid = f.teams?.away?.id;
       if (!hid || !aid) return res.status(404).json({ error: "Equipos no resueltos" });
-      const fromDate = new Date(matchDate); fromDate.setDate(fromDate.getDate() - 120);
-      const range = `from=${toDateStr(fromDate)}&to=${toDateStr(matchDate)}`;
-      const [hf, afx] = await Promise.all([
-        af(`/fixtures?team=${hid}&league=${AF_LIGAPRO_ID}&season=${AF_LIGAPRO_SEASON}&${range}`),
-        af(`/fixtures?team=${aid}&league=${AF_LIGAPRO_ID}&season=${AF_LIGAPRO_SEASON}&${range}`)
-      ]);
-      const before = list => (list || []).filter(x => new Date(x.fixture?.date) < matchDate)
-        .sort((a, b) => new Date(a.fixture?.date) - new Date(b.fixture?.date));
-      home = computeTeamStatsAF(hid, before(hf.response), f.teams?.home?.name || "Local");
-      away = computeTeamStatsAF(aid, before(afx.response), f.teams?.away?.name || "Visitante");
+      const seasonData = await af(`/fixtures?league=${AF_LIGAPRO_ID}&season=${AF_LIGAPRO_SEASON}`);
+      games = (seasonData.response || []).filter(afFinished).map(canonicalAF)
+        .filter(g => new Date(g.date) < matchDate);
+      home = statsFromCanonical(hid, games, f.teams?.home?.name || "Local", "home");
+      away = statsFromCanonical(aid, games, f.teams?.away?.name || "Visitante", "away");
       compCode = "LIGAPRO";
       matchInfo = { id: f.fixture?.id, utcDate: f.fixture?.date, status: "FINISHED", competition: { name: "LigaPro Serie A", code: "LIGAPRO" }, homeTeam: { id: hid, name: f.teams?.home?.name }, awayTeam: { id: aid, name: f.teams?.away?.name } };
       actual = { home: f.goals?.home, away: f.goals?.away };
@@ -840,37 +1104,57 @@ app.get("/api/backtest/match", async (req, res) => {
       const comp = m.competition?.code || m.competition?.id;
       const hid = m.homeTeam?.id, aid = m.awayTeam?.id;
       if (!comp || !hid || !aid) return res.status(404).json({ error: "No se pudo resolver el partido" });
-      const fromDate = new Date(matchDate); fromDate.setDate(fromDate.getDate() - 365);
-      const dateRange = `dateFrom=${toDateStr(fromDate)}&dateTo=${toDateStr(matchDate)}`;
-      const [hd, ad] = await Promise.all([
-        fd(`/teams/${hid}/matches?competitions=${encodeURIComponent(comp)}&status=FINISHED&${dateRange}&limit=50`),
-        fd(`/teams/${aid}/matches?competitions=${encodeURIComponent(comp)}&status=FINISHED&${dateRange}&limit=50`)
-      ]);
-      const before = list => (list || []).filter(x => new Date(x.utcDate) < matchDate)
-        .sort((a, b) => new Date(a.utcDate) - new Date(b.utcDate));
-      home = computeTeamStatsFD(hid, before(hd.matches), m.homeTeam?.name || "Local");
-      away = computeTeamStatsFD(aid, before(ad.matches), m.awayTeam?.name || "Visitante");
+      const seasonYear = m.season?.startDate ? new Date(m.season.startDate).getFullYear() : matchDate.getFullYear();
+      try {
+        const seasonData = await fd(`/competitions/${encodeURIComponent(comp)}/matches?season=${seasonYear}`);
+        games = (seasonData.matches || []).filter(fdFinished).map(canonicalFD)
+          .filter(g => new Date(g.date) < matchDate);
+      } catch (_) { games = []; }
+      if (games.length < 5) {
+        const fromDate = new Date(matchDate); fromDate.setDate(fromDate.getDate() - 365);
+        const dateRange = `dateFrom=${toDateStr(fromDate)}&dateTo=${toDateStr(matchDate)}`;
+        const [hd, ad] = await Promise.all([
+          fd(`/teams/${hid}/matches?competitions=${encodeURIComponent(comp)}&status=FINISHED&${dateRange}&limit=50`),
+          fd(`/teams/${aid}/matches?competitions=${encodeURIComponent(comp)}&status=FINISHED&${dateRange}&limit=50`)
+        ]);
+        const byKey = new Map();
+        for (const mm of [...(hd.matches || []), ...(ad.matches || [])]) {
+          if (fdFinished(mm) && new Date(mm.utcDate) < matchDate) byKey.set(mm.id, canonicalFD(mm));
+        }
+        games = [...byKey.values()];
+      }
+      home = statsFromCanonical(hid, games, m.homeTeam?.name || "Local", "home");
+      away = statsFromCanonical(aid, games, m.awayTeam?.name || "Visitante", "away");
       compCode = m.competition?.code;
       matchInfo = { id: m.id, utcDate: m.utcDate, status: m.status, competition: m.competition, homeTeam: m.homeTeam, awayTeam: m.awayTeam, venue: m.venue };
       actual = { home: m.score?.fullTime?.home, away: m.score?.fullTime?.away };
     }
 
+    const league = leagueBaseline(games);
+    const ratings = eloFromGames(games);
+    home.elo = ratings.get(String(matchInfo.homeTeam?.id)) || 1500;
+    away.elo = ratings.get(String(matchInfo.awayTeam?.id)) || 1500;
+
     if (actual.home == null || actual.away == null) return res.status(400).json({ error: "El partido todavía no tiene marcador final" });
     const stats = await espnActualFootballStats(matchInfo);
-    const analysis = buildFootballAnalysis(home, away, getDefaults(compCode), { cards: 3.5, shots: 24.5, corners: 9.5 });
+    const analysis = buildFootballAnalysis(home, away, getDefaults(compCode), lines, { league });
     analysis.names = { home: matchInfo.homeTeam?.name, away: matchInfo.awayTeam?.name };
     const built = buildFootballRows(analysis, actual, stats);
+    const summary = summarizeBacktest(built.rows, built.picks, built.actuals);
+    const evaluation = evaluateFootballMatch(analysis.projection, actual);
+    summary.metrics = aggregateEvaluations([evaluation]);
     res.json({
       sport: "football",
       match: matchInfo,
-      home, away,
+      home, away, league, lines,
       analysis,
       actual,
       actualStats: stats,
       rows: built.rows,
       picks: built.picks,
-      summary: summarizeBacktest(built.rows, built.picks, built.actuals),
-      note: "Reconstruido solo con partidos anteriores. Tiros, córners y tarjetas reales se toman de ESPN cuando están disponibles."
+      metrics: summary.metrics,
+      summary,
+      note: "Reconstruido solo con partidos anteriores usando el motor central (ventanas temporada/10/5, local/visitante, Elo, Dixon-Coles y cuotas cuando existen)."
     });
   } catch (e) { res.status(e.status || 500).json({ error: e.message, details: e.details }); }
 });
@@ -896,16 +1180,34 @@ app.get("/api/backtest/football", async (req, res) => {
     const matches = (data.matches || [])
       .filter(m => m.score?.fullTime?.home != null && m.score?.fullTime?.away != null)
       .sort((a, b) => new Date(a.utcDate) - new Date(b.utcDate));
+
+    // Contexto ampliado de temporada para que las ventanas 10/5 y Elo tengan muestra.
+    let contextMatches = matches;
+    try {
+      const seasonYear = new Date(matches[0]?.utcDate || Date.now()).getFullYear();
+      const seasonData = await fd(`/competitions/${encodeURIComponent(competition)}/matches?season=${seasonYear}`);
+      const all = (seasonData.matches || []).filter(m => m.score?.fullTime?.home != null && m.score?.fullTime?.away != null);
+      if (all.length > matches.length) contextMatches = all;
+    } catch (_) { /* usa el rango de fechas */ }
+    const canonical = contextMatches.map(canonicalFD).sort((a, b) => new Date(a.date) - new Date(b.date));
+
     const rows = [];
+    const evaluations = [];
     for (const m of matches) {
       const hid = m.homeTeam?.id, aid = m.awayTeam?.id;
       if (!hid || !aid) continue;
-      const prior = matches.filter(x => new Date(x.utcDate) < new Date(m.utcDate));
-      const hs = computeTeamStatsFD(hid, prior, m.homeTeam?.name || "Local");
-      const as = computeTeamStatsFD(aid, prior, m.awayTeam?.name || "Visitante");
+      const matchDate = new Date(m.utcDate);
+      const prior = canonical.filter(x => new Date(x.date) < matchDate);
+      const hs = statsFromCanonical(hid, prior, m.homeTeam?.name || "Local", "home");
+      const as = statsFromCanonical(aid, prior, m.awayTeam?.name || "Visitante", "away");
       if (!hs.played || !as.played) continue;
-      const p = footballModel(hs, as);
-      const g = goalModelB(hs, as);
+      const league = leagueBaseline(prior);
+      const ratings = eloFromGames(prior);
+      hs.elo = ratings.get(String(hid)) || 1500;
+      as.elo = ratings.get(String(aid)) || 1500;
+      const analysis = buildFootballAnalysis(hs, as, getDefaults(competition), { cards: 3.5, shots: 24.5, corners: 9.5 }, { league });
+      const p = analysis.p1x2;
+      const g = analysis.goals;
       const pick = p.home >= p.draw && p.home >= p.away ? "L" : p.draw >= p.away ? "E" : "V";
       const hg = m.score.fullTime.home, ag = m.score.fullTime.away;
       const actual = hg > ag ? "L" : hg < ag ? "V" : "E";
@@ -913,12 +1215,15 @@ app.get("/api/backtest/football", async (req, res) => {
       const bttsActual = (hg >= 1 && ag >= 1) ? "SI" : "NO";
       const ouPred = g.over25 >= 50 ? "OVER" : "UNDER";
       const ouActual = (hg + ag) >= 3 ? "OVER" : "UNDER";
+      evaluations.push(evaluateFootballMatch(analysis.projection, { home: hg, away: ag }));
       rows.push({
         date: m.utcDate,
         match: `${m.homeTeam?.name || "Local"} vs ${m.awayTeam?.name || "Visitante"}`,
         score: `${hg}-${ag}`,
         pick, actual, hit1X2: pick === actual,
         probs: { L: Number(p.home.toFixed(1)), E: Number(p.draw.toFixed(1)), V: Number(p.away.toFixed(1)) },
+        lambdaH: Number(g.lambdaH.toFixed(2)),
+        lambdaA: Number(g.lambdaA.toFixed(2)),
         bttsPred, bttsActual, hitBTTS: bttsPred === bttsActual, bttsProb: Number(g.bttsYes.toFixed(1)),
         ouPred, ouActual, hitOU25: ouPred === ouActual, overProb: Number(g.over25.toFixed(1))
       });
@@ -932,6 +1237,7 @@ app.get("/api/backtest/football", async (req, res) => {
       hitOU25: rows.filter(r => r.hitOU25).length,
       accOU25: hitPct(rows.filter(r => r.hitOU25).length, rows.length)
     };
+    s.metrics = aggregateEvaluations(evaluations);
     res.json({ competition, from: toDateStr(from), to: toDateStr(to), summary: s, rows: rows.slice(-60).reverse() });
   } catch (e) { res.status(e.status || 500).json({ error: e.message, details: e.details }); }
 });
@@ -943,24 +1249,32 @@ app.get("/api/backtest/nba", async (req, res) => {
     const completed = events.filter(e => e.completed && e.scoreHome != null && e.scoreAway != null)
       .sort((a, b) => new Date(a.date) - new Date(b.date));
     const rows = [];
+    const evaluations = [];
     for (const g of completed) {
       const prior = completed.filter(x => new Date(x.date) < new Date(g.date));
-      const hs = computeEspnTeamStats(g.home.id, prior, g.home.name, []);
-      const as = computeEspnTeamStats(g.away.id, prior, g.away.name, []);
+      const priorFor = id => prior.filter(x => String(x.home?.id) === String(id) || String(x.away?.id) === String(id));
+      const hs = computeEspnTeamStats(g.home.id, priorFor(g.home.id), g.home.name, [], "home");
+      const as = computeEspnTeamStats(g.away.id, priorFor(g.away.id), g.away.name, [], "away");
       if (!hs.played || !as.played) continue;
-      const p = nbaModel(hs, as);
-      const pick = p.homeWin >= 50 ? "L" : "V";
+      const league = nbaLeagueContext(prior);
+      const ratings = nbaEloFromEvents(prior);
+      hs.elo = ratings.get(String(g.home.id)) || 1500;
+      as.elo = ratings.get(String(g.away.id)) || 1500;
+      const projection = nbaProjection({ home: hs, away: as, league, lines: { total: line }, odds: {} });
+      const homeWin = projection.probabilities.homeWin * 100;
+      const pick = homeWin >= 50 ? "L" : "V";
       const actual = g.scoreHome > g.scoreAway ? "L" : "V";
-      const ouPred = p.total >= line ? "OVER" : "UNDER";
+      const ouPred = projection.probabilities.over != null && projection.probabilities.over >= 0.5 ? "OVER" : "UNDER";
       const totalActual = g.scoreHome + g.scoreAway;
       const ouActual = totalActual >= line ? "OVER" : "UNDER";
+      evaluations.push(evaluateNbaMatch(projection, { home: g.scoreHome, away: g.scoreAway }));
       rows.push({
         date: g.date,
         match: `${g.home.name} vs ${g.away.name}`,
         score: `${g.scoreHome}-${g.scoreAway}`,
         pick, actual, hitWinner: pick === actual,
-        winProb: Number(p.homeWin.toFixed(1)),
-        expectedTotal: Number(p.total.toFixed(1)),
+        winProb: Number(homeWin.toFixed(1)),
+        expectedTotal: Number(projection.expected.total.toFixed(1)),
         totalActual,
         line,
         ouPred, ouActual, hitOU: ouPred === ouActual
@@ -973,6 +1287,7 @@ app.get("/api/backtest/nba", async (req, res) => {
       hitOU: rows.filter(r => r.hitOU).length,
       accOU: hitPct(rows.filter(r => r.hitOU).length, rows.length)
     };
+    s.metrics = aggregateEvaluations(evaluations);
     res.json({ line, summary: s, rows: rows.slice(-60).reverse() });
   } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
@@ -989,8 +1304,9 @@ function aiPrompt(note = "") {
     "1) percent: el porcentaje visible tal cual (ejemplo \"67%\"). " +
     "2) Si NO hay porcentaje pero SÍ hay cuota, calcula el porcentaje implícito = 100 / cuota y redondéalo a 1 decimal (ejemplo cuota 1.85 => \"54.1%\"), marcando calculated=true. " +
     "3) odds: la cuota visible como número (ejemplo 1.85), o null si no aparece. " +
-    "4) No inventes datos: si no hay ni porcentaje ni cuota, percent=null y calculated=false. " +
-    "Devuelve SOLO JSON con esta forma: {\"lines\":[{\"label\":\"Nombre de la línea\",\"percent\":\"70%\",\"odds\":null,\"calculated\":false,\"raw\":\"texto original\"}],\"note\":\"Observación breve\"}. " +
+    "4) group: familia del mercado (ejemplos: 1X2, BTTS, Goles, Córners, Tarjetas, Tiros, Ganador, Hándicap). " +
+    "5) No inventes datos: si no hay ni porcentaje ni cuota, percent=null y calculated=false. " +
+    "Devuelve SOLO JSON con esta forma: {\"lines\":[{\"label\":\"Nombre de la línea\",\"group\":\"Goles\",\"percent\":\"70%\",\"odds\":null,\"calculated\":false,\"raw\":\"texto original\"}],\"note\":\"Observación breve\"}. " +
     "Contexto adicional del usuario: " + note;
 }
 
@@ -1017,6 +1333,7 @@ function parseAiContent(content) {
     }
     return {
       label,
+      group: String(l.group || l.grupo || l.market || l.mercado || ""),
       percent,
       odds: Number.isFinite(oddsNumber) && oddsNumber > 1 ? oddsNumber : null,
       calculated,
@@ -1024,6 +1341,47 @@ function parseAiContent(content) {
     };
   });
   return { lines, note: String(parsed.note || parsed.nota || "") };
+}
+
+function percentNumber(value) {
+  const m = String(value || "").match(/(\d+(?:[.,]\d+)?)/);
+  if (!m) return null;
+  const n = Number(m[1].replace(",", "."));
+  return Number.isFinite(n) ? n / 100 : null;
+}
+
+/**
+ * Si la captura trae varios resultados del mismo mercado, normaliza sus
+ * porcentajes para eliminar el margen de la casa y marca la probabilidad justa.
+ */
+function enrichAiLines(lines) {
+  const groups = new Map();
+  for (const line of lines) {
+    const key = line.group || "General";
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(line);
+  }
+  const summary = [];
+  for (const [group, items] of groups) {
+    const probs = items.map(l => (l.odds ? impliedProbability(l.odds) : percentNumber(l.percent)));
+    const valid = probs.filter(p => Number.isFinite(p) && p > 0);
+    if (!valid.length) continue;
+    const total = valid.reduce((a, b) => a + b, 0);
+    items.forEach((l, i) => {
+      const p = probs[i];
+      if (!Number.isFinite(p) || p <= 0) return;
+      if (total > 0.98) l.fairPercent = round(p / total * 100, 1);
+      if (l.odds && Number.isFinite(l.fairPercent)) {
+        l.fairOdds = round(100 / l.fairPercent, 2);
+      }
+    });
+    summary.push({
+      group,
+      lines: items.length,
+      margin: round((total - 1) * 100, 1)
+    });
+  }
+  return summary;
 }
 
 async function openaiVision(image, prompt) {
@@ -1116,7 +1474,8 @@ app.post("/api/ai/screenshot", async (req, res) => {
       content = await openaiVision(image, prompt); model = OPENAI_MODEL;
     }
     const result = parseAiContent(content);
-    res.json({ ...result, provider: hasGemini ? "gemini" : "openai", model });
+    const groups = enrichAiLines(result.lines);
+    res.json({ ...result, groups, provider: hasGemini ? "gemini" : "openai", model });
   } catch (e) { res.status(e.status || 500).json({ error: e.message, raw: e.raw }); }
 });
 

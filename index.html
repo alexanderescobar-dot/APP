@@ -83,6 +83,19 @@
             <label>Línea córners totales<input type="number" id="lineCorners" min="0" step="0.5" value="9.5"></label>
           </div>
         </div>
+        <div class="lines-config">
+          <h3>Cuotas (opcional) · probabilidad justa y valor esperado</h3>
+          <p class="hint">Si pegas cuotas reales, el motor elimina el margen de la casa y calcula el EV de cada selección.</p>
+          <div class="grid-3">
+            <label>Cuota local<input type="number" id="oddHome" min="1" step="0.01" placeholder="Ej: 1.65"></label>
+            <label>Cuota empate<input type="number" id="oddDraw" min="1" step="0.01" placeholder="Ej: 4.20"></label>
+            <label>Cuota visitante<input type="number" id="oddAway" min="1" step="0.01" placeholder="Ej: 5.50"></label>
+            <label>Cuota BTTS Sí<input type="number" id="oddBttsYes" min="1" step="0.01" placeholder="Ej: 1.90"></label>
+            <label>Cuota BTTS No<input type="number" id="oddBttsNo" min="1" step="0.01" placeholder="Ej: 1.90"></label>
+            <label>Cuota Más 2.5<input type="number" id="oddOver25" min="1" step="0.01" placeholder="Ej: 2.10"></label>
+            <label>Cuota Menos 2.5<input type="number" id="oddUnder25" min="1" step="0.01" placeholder="Ej: 1.75"></label>
+          </div>
+        </div>
         <div class="actions"><button type="submit">Calcular análisis</button></div>
       </form>
     </section>
@@ -151,6 +164,15 @@
             <label>Línea total robos<input type="number" id="nba-lineStl" min="0" step="0.5" value="14.5"></label>
             <label>Línea total rebotes<input type="number" id="nba-lineReb" min="0" step="0.5" value="88.5"></label>
             <label>Línea total asistencias<input type="number" id="nba-lineAst" min="0" step="0.5" value="51.5"></label>
+          </div>
+        </div>
+        <div class="lines-config">
+          <h3>Cuotas (opcional) · probabilidad justa y valor esperado</h3>
+          <div class="grid-3">
+            <label>Cuota local<input type="number" id="nba-oddHome" min="1" step="0.01" placeholder="Ej: 1.85"></label>
+            <label>Cuota visitante<input type="number" id="nba-oddAway" min="1" step="0.01" placeholder="Ej: 2.05"></label>
+            <label>Cuota Más total<input type="number" id="nba-oddOver" min="1" step="0.01" placeholder="Ej: 1.91"></label>
+            <label>Cuota Menos total<input type="number" id="nba-oddUnder" min="1" step="0.01" placeholder="Ej: 1.91"></label>
           </div>
         </div>
         <div class="actions"><button type="submit">Calcular análisis NBA</button></div>
@@ -244,7 +266,7 @@
       <h2>Líneas detectadas</h2>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Línea</th><th>Porcentaje</th><th>Texto original</th></tr></thead>
+          <thead><tr><th>Línea</th><th>Grupo</th><th>Porcentaje</th><th>Prob. justa</th><th>Texto original</th></tr></thead>
           <tbody id="ai-rows"></tbody>
         </table>
       </div>

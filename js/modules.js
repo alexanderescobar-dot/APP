@@ -149,6 +149,11 @@
     addProb(box, "Efectividad", fmt(s.acc, 1), "%");
     addProb(box, "Mejor línea cumplida", s.bestHit ? fmt(s.bestHit.probability, 1) : "-", s.bestHit ? "%" : "");
     addProb(box, "Marcador real", score, "");
+    var metrics = s.metrics || data.metrics || {};
+    if (metrics.brier != null) addProb(box, "Brier (menor mejor)", fmt(metrics.brier, 4), "");
+    if (metrics.logLoss != null) addProb(box, "Log Loss (menor mejor)", fmt(metrics.logLoss, 4), "");
+    if (metrics.maeGoals != null) addProb(box, "MAE goles", fmt(metrics.maeGoals, 2), "");
+    if (metrics.maeTotal != null) addProb(box, "MAE puntos", fmt(metrics.maeTotal, 2), "");
     el("bt-note").textContent = s.bestHit
       ? ("Línea cumplida con mayor probabilidad: " + s.bestHit.option + " (" + fmt(s.bestHit.probability, 1) + "%).")
       : "No hay líneas verificables para este partido.";
@@ -166,6 +171,9 @@
       addStatRow("Prom. goles a favor", fmt(data.home?.avgGF, 2), fmt(data.away?.avgGF, 2));
       addStatRow("Prom. goles en contra", fmt(data.home?.avgGA, 2), fmt(data.away?.avgGA, 2));
       addStatRow("% victorias", fmt(data.home?.winPct, 1) + "%", fmt(data.away?.winPct, 1) + "%");
+      addStatRow("Muestra temporada", data.home?.windows?.season?.played ?? data.home?.played, data.away?.windows?.season?.played ?? data.away?.played);
+      addStatRow("Muestra local/visitante", data.home?.venueGames ?? "-", data.away?.venueGames ?? "-");
+      addStatRow("Elo", fmt(data.home?.elo, 0), fmt(data.away?.elo, 0));
       addStatRow("Forma", data.home?.form, data.away?.form);
     } else {
       addStatRow("Juegos analizados", data.home?.played, data.away?.played);
@@ -265,18 +273,26 @@
       lines.forEach(function(line){
         var tr = document.createElement("tr");
         addCell(tr, line.label);
+        addCell(tr, line.group || "-");
         addCell(tr, line.percent ? line.percent + (line.calculated ? " (calc.)" : "") : "-");
+        addCell(tr, line.fairPercent != null ? fmt(line.fairPercent, 1) + "%" : "-");
         addCell(tr, line.raw);
         body.appendChild(tr);
       });
-      el("ai-note-out").textContent = data.note || "";
+      var groupText = (data.groups || []).map(function(g){
+        return g.group + ": " + g.lines + " líneas, margen " + fmt(g.margin, 1) + "%";
+      }).join(" · ");
+      el("ai-note-out").textContent = (data.note || "") + (groupText ? " | " + groupText : "");
       el("ai-result-card").hidden = false;
       var provider = data.provider === "gemini" ? " · Gemini" : data.provider === "openai" ? " · OpenAI" : "";
       if(lines.length === 0){
         setStatus("ai-status", "No se detectaron líneas en la captura. Prueba con una imagen más nítida o recortada." , true);
       } else {
         var calc = lines.filter(function(l){ return l.calculated; }).length;
-        setStatus("ai-status", "Listo: " + lines.length + " líneas detectadas" + (calc ? " (" + calc + " calculadas desde cuota)" : "") + provider + ".");
+        var groups = data.groups || [];
+        var withVig = groups.filter(function(g){ return g.margin > 0.5; });
+        var vigText = withVig.length ? " · " + withVig.length + " grupos con margen normalizado" : "";
+        setStatus("ai-status", "Listo: " + lines.length + " líneas detectadas" + (calc ? " (" + calc + " calculadas desde cuota)" : "") + vigText + provider + ".");
       }
     } catch(e){
       setStatus("ai-status", "Error: " + e.message, true);

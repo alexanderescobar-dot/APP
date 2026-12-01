@@ -15,8 +15,8 @@
   var currentGames = []; var selectedGame = null;
 
   function setStatus(msg, err){ var el=document.getElementById("nba-status"); el.textContent=msg||""; el.className="status"+(err?" error":""); }
-  async function fetchJson(url){
-    var res; try { res = await fetch(API_BASE + url); } catch(e){ throw new Error("No se pudo conectar al servidor local. Inicia FutbolStats.bat o npm.cmd start."); }
+  async function fetchJson(url, options){
+    var res; try { res = await fetch(API_BASE + url, options); } catch(e){ throw new Error("No se pudo conectar al servidor local. Inicia FutbolStats.bat o npm.cmd start."); }
     var data = await res.json().catch(function(){return {};});
     if(!res.ok) throw new Error(data.error || ("Error HTTP "+res.status));
     return data;
@@ -31,8 +31,13 @@
     return 0.5*(1+sign*erf);
   }
 
+  var selectedWindows = { home: null, away: null };
+  var selectedLeague = null;
+  var teamElo = { A: null, B: null };
+
   function getTeam(prefix){
     var played=num("nba-played"+prefix)||1, wins=num("nba-wins"+prefix)||0, losses=num("nba-losses"+prefix)||0;
+    var role = prefix === "A" ? "home" : "away";
     return {
       name: text("nba-name"+prefix)||("Equipo "+prefix),
       played, wins, losses,
@@ -41,65 +46,96 @@
       threePT: num("nba-3pt"+prefix)||12.5,
       steals: num("nba-stl"+prefix)||7.5,
       rebounds: num("nba-reb"+prefix)||44.0,
-      assists: num("nba-ast"+prefix)||26.0
+      assists: num("nba-ast"+prefix)||26.0,
+      elo: teamElo[prefix] ?? null,
+      windows: selectedWindows[role]?.windows || null,
+      venueGames: selectedWindows[role]?.venueGames ?? null
     };
   }
 
-  function calc(a,b){
-    var expHome = (a.avgPF + b.avgPA)/2;
-    var expAway = (b.avgPF + a.avgPA)/2;
-    var diff = expHome - expAway;
-    var sd = 12;
-    var homeWin = clamp(normalCDF(diff/sd,0,1/Math.sqrt(2))*100, 1, 99);
-    var awayWin = 100-homeWin;
-    return { expHome, expAway, total: expHome+expAway, homeWin, awayWin };
+  function teamPayload(t, role){
+    var played = t.played || 1;
+    var base = { played: played, wins: t.wins, losses: t.losses, pf: t.avgPF * played, pa: t.avgPA * played };
+    var saved = selectedWindows[role];
+    var windows = { season: base, last10: base, last5: base };
+    if (saved && saved.windows) {
+      windows.season = saved.windows.season || base;
+      windows.last10 = saved.windows.last10 || base;
+      windows[role] = saved.windows[role] || base;
+    } else {
+      windows[role] = base;
+    }
+    return {
+      name: t.name, elo: t.elo, played: t.played, wins: t.wins, losses: t.losses,
+      avgPF: t.avgPF, avgPA: t.avgPA,
+      windows: windows,
+      counts: { threePT: t.threePT, steals: t.steals, rebounds: t.rebounds, assists: t.assists }
+    };
   }
 
-  function render(a,b){
-    var p = calc(a,b);
-    var linePts=num("nba-linePts")??220.5, line3=num("nba-line3")??24.5, lineStl=num("nba-lineStl")??14.5, lineReb=num("nba-lineReb")??88.5, lineAst=num("nba-lineAst")??51.5;
-    var sdTotal=16, sd3=4, sdStl=3, sdReb=6, sdAst=5;
-    var overPts=(1-normalCDF(linePts,p.total,sdTotal))*100;
-    var total3=a.threePT+b.threePT, totalStl=a.steals+b.steals, totalReb=a.rebounds+b.rebounds, totalAst=a.assists+b.assists;
-    var over3=(1-normalCDF(line3,total3,sd3))*100;
-    var overStl=(1-normalCDF(lineStl,totalStl,sdStl))*100;
-    var overReb=(1-normalCDF(lineReb,totalReb,sdReb))*100;
-    var overAst=(1-normalCDF(lineAst,totalAst,sdAst))*100;
+  function readOdds(){
+    return { home: num("nba-oddHome"), away: num("nba-oddAway"), over: num("nba-oddOver"), under: num("nba-oddUnder") };
+  }
+
+  function renderProjection(a,b,projection){
+    var p = projection.probabilities, e = projection.expected;
+    var homeWin = p.homeWin * 100, awayWin = p.awayWin * 100;
 
     document.getElementById("nba-labelA").textContent="Local: "+a.name;
     document.getElementById("nba-labelB").textContent="Visitante: "+b.name;
     document.getElementById("nba-probability").innerHTML =
-      '<div class="prob-box"><div>'+a.name+' gana</div><div class="value">'+fmt(p.homeWin,1)+'%</div></div>' +
-      '<div class="prob-box"><div>Total pts esperado</div><div class="value">'+fmt(p.total,1)+'</div></div>' +
-      '<div class="prob-box"><div>'+b.name+' gana</div><div class="value">'+fmt(p.awayWin,1)+'%</div></div>';
+      '<div class="prob-box"><div>'+a.name+' gana</div><div class="value">'+fmt(homeWin,1)+'%</div></div>' +
+      '<div class="prob-box"><div>Total pts esperado</div><div class="value">'+fmt(e.total,1)+'</div></div>' +
+      '<div class="prob-box"><div>'+b.name+' gana</div><div class="value">'+fmt(awayWin,1)+'%</div></div>';
 
     var mb=document.getElementById("nba-markets-body"); mb.innerHTML="";
-    function row(m,r,pr){ var tr=document.createElement("tr"); tr.innerHTML="<td>"+m+"</td><td>"+r+"</td><td><strong>"+pr+"</strong></td>"; mb.appendChild(tr); }
-    row("Ganador", a.name, fmt(p.homeWin,1)+"%");
-    row("Ganador", b.name, fmt(p.awayWin,1)+"%");
-    row("Puntos esperados", a.name+" / "+b.name+" / Total", fmt(p.expHome,1)+" / "+fmt(p.expAway,1)+" / "+fmt(p.total,1));
-    row("Total puntos (línea "+fmt(linePts,1)+")", "Más de "+fmt(linePts,1), fmt(overPts,1)+"%");
-    row("Total puntos (línea "+fmt(linePts,1)+")", "Menos de "+fmt(linePts,1), fmt(100-overPts,1)+"%");
-    row("Total 3PT (est.)", "Esperado", fmt(total3,1));
-    row("Total 3PT (línea "+fmt(line3,1)+")", "Más de "+fmt(line3,1), fmt(over3,1)+"%");
-    row("Total 3PT (línea "+fmt(line3,1)+")", "Menos de "+fmt(line3,1), fmt(100-over3,1)+"%");
-    row("Total robos (est.)", "Esperado", fmt(totalStl,1));
-    row("Total robos (línea "+fmt(lineStl,1)+")", "Más de "+fmt(lineStl,1), fmt(overStl,1)+"%");
-    row("Total robos (línea "+fmt(lineStl,1)+")", "Menos de "+fmt(lineStl,1), fmt(100-overStl,1)+"%");
-    row("Total rebotes (est.)", "Esperado", fmt(totalReb,1));
-    row("Total rebotes (línea "+fmt(lineReb,1)+")", "Más de "+fmt(lineReb,1), fmt(overReb,1)+"%");
-    row("Total rebotes (línea "+fmt(lineReb,1)+")", "Menos de "+fmt(lineReb,1), fmt(100-overReb,1)+"%");
-    row("Total asistencias (est.)", "Esperado", fmt(totalAst,1));
-    row("Total asistencias (línea "+fmt(lineAst,1)+")", "Más de "+fmt(lineAst,1), fmt(overAst,1)+"%");
-    row("Total asistencias (línea "+fmt(lineAst,1)+")", "Menos de "+fmt(lineAst,1), fmt(100-overAst,1)+"%");
+    function row(m,r,pr,title){ var tr=document.createElement("tr"); if(title) tr.title=title; tr.innerHTML="<td>"+m+"</td><td>"+r+"</td><td><strong>"+pr+"</strong></td>"; mb.appendChild(tr); }
+    (projection.markets || []).forEach(function(m){
+      var prob = fmt(m.probability,1)+"%";
+      if (m.odds != null) prob += " · cuota "+fmt(m.odds,2);
+      if (m.fairProbability != null) prob += " · justa "+fmt(m.fairProbability,1)+"%";
+      if (m.ev != null) prob += " · EV "+(m.ev>0?"+":"")+fmt(m.ev,1)+"%";
+      row(m.group, m.option, prob);
+    });
+    if (!(projection.markets || []).length) {
+      row("Ganador", a.name, fmt(homeWin,1)+"%");
+      row("Ganador", b.name, fmt(awayWin,1)+"%");
+    }
 
-    var fav = p.homeWin>=p.awayWin ? a.name : b.name;
+    var fav = homeWin>=awayWin ? a.name : b.name;
+    var warn = (projection.warnings || []).length ? " Avisos: " + projection.warnings.join(" ") : "";
     document.getElementById("nba-summary-text").textContent =
       (selectedGame ? (selectedGame.homeTeam.name+" (Local) vs "+selectedGame.awayTeam.name+" (Visitante). ") : "") +
-      "El modelo estima favorito a "+fav+". Puntos esperados: "+fmt(p.expHome,1)+"-"+fmt(p.expAway,1)+" (total "+fmt(p.total,1)+"). "+
-      "Totales estimados: 3PT "+fmt(total3,1)+", robos "+fmt(totalStl,1)+", rebotes "+fmt(totalReb,1)+", asistencias "+fmt(totalAst,1)+". "+
-      "3PT, robos, rebotes y asistencias son estimados por defecto y editables; la probabilidad es heurística, no garantía.";
+      "Modelo: "+(projection.model?.name || "motor central")+". El motor estima favorito a "+fav+". Puntos esperados: "+fmt(e.homePoints,1)+"-"+fmt(e.awayPoints,1)+" (total "+fmt(e.total,1)+"). "+
+      "Margen esperado: "+fmt(e.margin,1)+". "+
+      "3PT, robos, rebotes y asistencias son estimados por defecto y editables."+warn+
+      " Estimación estadística, no garantía.";
     document.getElementById("nba-results").hidden = false;
+  }
+
+  async function render(a,b){
+    try {
+      var data = await fetchJson("/api/calc/nba", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          home: teamPayload(a, "home"),
+          away: teamPayload(b, "away"),
+          league: selectedLeague || {},
+          lines: {
+            total: num("nba-linePts") ?? 220.5,
+            threePT: num("nba-line3") ?? 24.5,
+            steals: num("nba-lineStl") ?? 14.5,
+            rebounds: num("nba-lineReb") ?? 88.5,
+            assists: num("nba-lineAst") ?? 51.5
+          },
+          odds: readOdds()
+        })
+      });
+      renderProjection(a,b,data.projection);
+    } catch(e){
+      setStatus("Error al calcular con el motor central: "+e.message, true);
+    }
   }
 
   function renderGames(){
@@ -131,6 +167,11 @@
     try {
       var data = await fetchJson("/api/nba/game-analysis?eventId="+encodeURIComponent(id));
       selectedGame = data.game;
+      selectedWindows.home = data.home;
+      selectedWindows.away = data.away;
+      selectedLeague = data.league || null;
+      teamElo.A = data.home?.elo ?? null;
+      teamElo.B = data.away?.elo ?? null;
       var h=data.home, a=data.away, est=data.estimated, statsSource = est?.source || "estimated";
       setVal("nba-nameA",h.name); setVal("nba-playedA",h.played||5); setVal("nba-winsA",h.wins||0); setVal("nba-lossesA",h.losses||0); setVal("nba-pfA",fmt(h.avgPF,1)); setVal("nba-paA",fmt(h.avgPA,1));
       setVal("nba-nameB",a.name); setVal("nba-playedB",a.played||5); setVal("nba-winsB",a.wins||0); setVal("nba-lossesB",a.losses||0); setVal("nba-pfB",fmt(a.avgPF,1)); setVal("nba-paB",fmt(a.avgPA,1));
@@ -140,7 +181,7 @@
       var box=document.getElementById("nba-selected"); var d=new Date(selectedGame.utcDate);
       box.hidden=false; box.innerHTML="<strong>Juego seleccionado:</strong> "+h.name+" (Local) vs "+a.name+" (Visitante)<br><span class='hint' style='color:#bbf7d0'>"+(isNaN(d)?selectedGame.utcDate:d.toLocaleString())+" · NBA</span><br><span class='hint' style='color:#fcd34d'>"+(est.note||"")+"</span>";
       setStatus("Datos cargados. Puedes editar y calcular.");
-      render(getTeam("A"), getTeam("B"));
+      await render(getTeam("A"), getTeam("B"));
     } catch(e){ setStatus("Error: "+e.message, true); }
   }
 
