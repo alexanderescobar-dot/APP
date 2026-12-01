@@ -37,10 +37,8 @@
     var sel = el("bt-competition");
     if (el("bt-sport").value === "nba") {
       sel.innerHTML = '<option value="NBA">NBA</option>';
-      el("bt-nba-lines").hidden = false;
       return;
     }
-    el("bt-nba-lines").hidden = true;
     try {
       var data = await fetchJson("/api/competitions");
       sel.innerHTML = "";
@@ -90,8 +88,8 @@
     if(!comp){ setStatus("bt-status", "Selecciona una competición.", true); return; }
     setStatus("bt-status", "Cargando partidos pasados...");
     try {
-      var url = "/api/history/matches?competition=" + encodeURIComponent(comp) +
-        "&days=" + encodeURIComponent(el("bt-days").value || 30);
+      var days = comp === "LIGAPRO" ? 120 : 60;
+      var url = "/api/history/matches?competition=" + encodeURIComponent(comp) + "&days=" + days;
       var data = await fetchJson(url);
       btMatches = data.matches || [];
       el("bt-selected").hidden = true;
@@ -112,10 +110,6 @@
       var url = "/api/backtest/match?sport=" + sport + "&matchId=" + encodeURIComponent(id);
       if(sport === "football"){
         url += "&competition=" + encodeURIComponent(el("bt-competition").value);
-      } else {
-        ["linePts","line3","lineStl","lineReb","lineAst"].forEach(function(k){
-          url += "&" + k + "=" + encodeURIComponent(el("bt-" + k).value);
-        });
       }
       var data = await fetchJson(url);
       renderBtResult(data, sport);
@@ -208,12 +202,8 @@
       addRealRow("Tarjetas amarillas", st.home.yellow, st.away.yellow, null);
       addRealRow("Tarjetas rojas", st.home.red, st.away.red, null);
       addRealRow("Tarjetas totales", null, null, st.totals?.cards);
-    } else if(sport === "nba" && st.home){
-      addRealRow("Puntos", data.actual?.home, data.actual?.away, (data.actual?.home || 0) + (data.actual?.away || 0));
-      addRealRow("3PT", st.home?.threePT, st.away?.threePT, null);
-      addRealRow("Robos", st.home?.steals, st.away?.steals, null);
-      addRealRow("Rebotes", st.home?.rebounds, st.away?.rebounds, null);
-      addRealRow("Asistencias", st.home?.assists, st.away?.assists, null);
+    } else if(sport === "nba"){
+      addRealRow("Marcador final", data.actual?.home, data.actual?.away, (data.actual?.home || 0) + (data.actual?.away || 0));
     } else {
       addRealRow("Estadísticas reales", "Sin dato", "Sin dato", "-");
     }
@@ -256,16 +246,24 @@
     }
   }
 
-  el("bt-load").addEventListener("click", loadBtMatches);
-  el("bt-search").addEventListener("input", renderBtMatches);
-  el("bt-sport").addEventListener("change", function(){
+  function resetBt(){ 
     btMatches = [];
     el("bt-matches").innerHTML = "";
     el("bt-selected").hidden = true;
     el("bt-result-card").hidden = true;
     setStatus("bt-status", "");
-    loadBtCompetitions();
+  }
+
+  el("bt-load").addEventListener("click", loadBtMatches);
+  el("bt-search").addEventListener("input", renderBtMatches);
+  el("bt-competition").addEventListener("change", function(){ resetBt(); loadBtMatches(); });
+  el("bt-sport").addEventListener("change", async function(){
+    resetBt();
+    await loadBtCompetitions();
+    loadBtMatches();
   });
+  var btTab = document.querySelector('.tab[data-tab="backtest"]');
+  if(btTab) btTab.addEventListener("click", function(){ if(!btMatches.length) loadBtMatches(); });
   el("ai-run").addEventListener("click", runAi);
   loadBtCompetitions();
 })();

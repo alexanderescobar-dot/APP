@@ -753,95 +753,46 @@ function buildFootballRows(analysis, actual, stats) {
   return { rows, picks, actuals };
 }
 
-function normalOverProb(line, mean, sd) {
-  return { over: (1 - normalCdfB((line - mean) / sd)) * 100, under: normalCdfB((line - mean) / sd) * 100 };
-}
-
-function buildNbaRows(home, away, model, lines, actualScores, actualBoxes) {
+function buildNbaRows(home, away, model, actualScores) {
   const hg = actualScores?.home, ag = actualScores?.away;
-  if (hg == null || ag == null) return { rows: [], picks: {}, actuals: {}, expected: {} };
-  const b1 = actualBoxes?.[0], b2 = actualBoxes?.[1];
-  const sum = key => (b1?.[key] != null && b2?.[key] != null) ? b1[key] + b2[key] : null;
-  const totals = {
-    PTS: hg + ag,
-    three: sum("threePT"), stl: sum("steals"), reb: sum("rebounds"), ast: sum("assists")
-  };
-  const expected = {
-    PTS: model.total,
-    three: (home.threePT || 0) + (away.threePT || 0),
-    stl: (home.steals || 0) + (away.steals || 0),
-    reb: (home.rebounds || 0) + (away.rebounds || 0),
-    ast: (home.assists || 0) + (away.assists || 0)
-  };
-  const configs = {
-    PTS: { line: lines.pts, sd: 16, label: "Total puntos" },
-    three: { line: lines.three, sd: 4, label: "Total 3PT" },
-    stl: { line: lines.stl, sd: 3, label: "Total robos" },
-    reb: { line: lines.reb, sd: 6, label: "Total rebotes" },
-    ast: { line: lines.ast, sd: 5, label: "Total asistencias" }
-  };
+  if (hg == null || ag == null) return { rows: [], picks: {}, actuals: {}, expected: {}, totals: {} };
   const actualWinner = hg > ag ? "HOME" : "AWAY";
   const picks = { WINNER: model.homeWin >= 50 ? "HOME" : "AWAY" };
   const actuals = { WINNER: actualWinner };
-  for (const k of Object.keys(configs)) {
-    picks[k] = normalOverProb(configs[k].line, expected[k], configs[k].sd).over >= 50 ? "OVER" : "UNDER";
-    actuals[k] = totals[k] == null ? null : (totals[k] > configs[k].line ? "OVER" : "UNDER");
-  }
   const rows = [
     makeHRow("WINNER", "HOME", "Gana " + (home.name || "local"), model.homeWin, actualWinner === "HOME" ? "Ganó local" : "Ganó visitante", actualWinner, picks.WINNER),
     makeHRow("WINNER", "AWAY", "Gana " + (away.name || "visitante"), model.awayWin, actualWinner === "HOME" ? "Ganó local" : "Ganó visitante", actualWinner, picks.WINNER)
   ];
-  for (const k of Object.keys(configs)) {
-    const cfg = configs[k];
-    const prob = normalOverProb(cfg.line, expected[k], cfg.sd);
-    const real = totals[k];
-    const actualText = real == null ? "Sin dato real"
-      : (real > cfg.line ? "Más de " + cfg.line + " (" + real + " reales)" : "Menos de " + cfg.line + " (" + real + " reales)");
-    rows.push(makeHRow(k, "OVER", cfg.label + " > " + cfg.line, prob.over, actualText, actuals[k], picks[k]));
-    rows.push(makeHRow(k, "UNDER", cfg.label + " < " + cfg.line, prob.under, actualText, actuals[k], picks[k]));
-  }
-  return { rows, picks, actuals, expected, totals };
+  return {
+    rows, picks, actuals,
+    expected: { PTS: model.total },
+    totals: { PTS: hg + ag }
+  };
 }
 
 async function backtestNbaMatch(req, res) {
   const { matchId } = req.query;
   if (!matchId) return res.status(400).json({ error: "matchId requerido" });
-  const lines = {
-    pts: Number(req.query.linePts) || 220.5,
-    three: Number(req.query.line3) || 24.5,
-    stl: Number(req.query.lineStl) || 14.5,
-    reb: Number(req.query.lineReb) || 88.5,
-    ast: Number(req.query.lineAst) || 51.5
-  };
   const events = await espnEvents(1, 0);
   const g = events.find(e => String(e.id) === String(matchId));
   if (!g) return res.status(404).json({ error: "Juego NBA no encontrado en el rango cargado" });
   const prior = events.filter(e => e.completed && new Date(e.date) < new Date(g.date));
   const lastFor = id => prior.filter(e => String(e.home?.id) === String(id) || String(e.away?.id) === String(id)).slice(-5);
-  const homeLast = lastFor(g.home.id), awayLast = lastFor(g.away.id);
-  const boxes = await Promise.all([
-    ...homeLast.map(e => espnBoxStats(e.id, g.home.id)),
-    ...awayLast.map(e => espnBoxStats(e.id, g.away.id))
-  ]);
-  const home = computeEspnTeamStats(g.home.id, homeLast, g.home.name, boxes);
-  const away = computeEspnTeamStats(g.away.id, awayLast, g.away.name, boxes);
+  const home = computeEspnTeamStats(g.home.id, lastFor(g.home.id), g.home.name, []);
+  const away = computeEspnTeamStats(g.away.id, lastFor(g.away.id), g.away.name, []);
   const model = nbaModel(home, away);
-  const actualBoxes = await Promise.all([
-    espnBoxStats(g.id, g.home.id),
-    espnBoxStats(g.id, g.away.id)
-  ]);
-  const built = buildNbaRows(home, away, model, lines, { home: g.scoreHome, away: g.scoreAway }, actualBoxes);
+  const built = buildNbaRows(home, away, model, { home: g.scoreHome, away: g.scoreAway });
   return res.json({
     sport: "nba",
     match: { id: g.id, utcDate: g.date, status: "FINISHED", competition: { name: "NBA", code: "NBA" }, homeTeam: g.home, awayTeam: g.away },
     home, away,
-    analysis: { model, expected: built.expected, lines, picks: built.picks },
+    analysis: { model, expected: built.expected, picks: built.picks },
     actual: { home: g.scoreHome, away: g.scoreAway, totals: built.totals },
-    actualStats: { source: "ESPN", home: actualBoxes[0], away: actualBoxes[1] },
+    actualStats: { source: "ESPN" },
     rows: built.rows,
     picks: built.picks,
     summary: summarizeBacktest(built.rows, built.picks, built.actuals),
-    note: "Reconstruido solo con juegos anteriores al partido. Estadísticas reales tomadas de ESPN."
+    note: "Reconstruido solo con juegos anteriores al partido. Se muestra el ganador y el marcador final real."
   });
 }
 
