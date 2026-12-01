@@ -4,9 +4,14 @@
   function setVal(id,v){ var el=document.getElementById(id); if(el) el.value = v ?? ""; }
   function fmt(n,d){ if(n==null||isNaN(n)) return "-"; return Number(n).toFixed(d==null?1:d); }
   function clamp(n,min,max){ return Math.max(min,Math.min(max,n)); }
-  function markEst(id, est){ var el=document.getElementById("est-"+id); if(!el) return; el.textContent = est?"estimado":"manual"; el.className="badge-est"+(est?"":" manual"); }
+  function markEst(id, state){
+    var el=document.getElementById("est-"+id); if(!el) return;
+    var s = state === true ? "estimated" : state === false ? "manual" : state;
+    el.textContent = s === "real" ? "real" : s === "manual" ? "manual" : "estimado";
+    el.className = "badge-est" + (s === "manual" ? " manual" : s === "real" ? " real" : "");
+  }
 
-  var API_BASE = (window.location.protocol === "file:" || window.location.port !== "3002") ? "http://localhost:3002" : "";
+  var API_BASE = window.location.protocol === "file:" ? "http://localhost:3002" : "";
   var currentGames = []; var selectedGame = null;
 
   function setStatus(msg, err){ var el=document.getElementById("nba-status"); el.textContent=msg||""; el.className="status"+(err?" error":""); }
@@ -126,12 +131,12 @@
     try {
       var data = await fetchJson("/api/nba/game-analysis?eventId="+encodeURIComponent(id));
       selectedGame = data.game;
-      var h=data.home, a=data.away, est=data.estimated;
+      var h=data.home, a=data.away, est=data.estimated, statsSource = est?.source || "estimated";
       setVal("nba-nameA",h.name); setVal("nba-playedA",h.played||5); setVal("nba-winsA",h.wins||0); setVal("nba-lossesA",h.losses||0); setVal("nba-pfA",fmt(h.avgPF,1)); setVal("nba-paA",fmt(h.avgPA,1));
       setVal("nba-nameB",a.name); setVal("nba-playedB",a.played||5); setVal("nba-winsB",a.wins||0); setVal("nba-lossesB",a.losses||0); setVal("nba-pfB",fmt(a.avgPF,1)); setVal("nba-paB",fmt(a.avgPA,1));
       setVal("nba-3ptA", est.home.threePT); setVal("nba-stlA", est.home.steals); setVal("nba-rebA", est.home.rebounds); setVal("nba-astA", est.home.assists);
       setVal("nba-3ptB", est.away.threePT); setVal("nba-stlB", est.away.steals); setVal("nba-rebB", est.away.rebounds); setVal("nba-astB", est.away.assists);
-      ["nba3A","nbastlA","nbarebA","nbaastA","nba3B","nbastlB","nbarebB","nbaastB"].forEach(function(k){ markEst(k,true); });
+      ["nba3A","nbastlA","nbarebA","nbaastA","nba3B","nbastlB","nbarebB","nbaastB"].forEach(function(k){ markEst(k, statsSource); });
       var box=document.getElementById("nba-selected"); var d=new Date(selectedGame.utcDate);
       box.hidden=false; box.innerHTML="<strong>Juego seleccionado:</strong> "+h.name+" (Local) vs "+a.name+" (Visitante)<br><span class='hint' style='color:#bbf7d0'>"+(isNaN(d)?selectedGame.utcDate:d.toLocaleString())+" · NBA</span><br><span class='hint' style='color:#fcd34d'>"+(est.note||"")+"</span>";
       setStatus("Datos cargados. Puedes editar y calcular.");
@@ -141,7 +146,7 @@
 
   ["nba-3ptA","nba-stlA","nba-rebA","nba-astA","nba-3ptB","nba-stlB","nba-rebB","nba-astB"].forEach(function(id, i){
     var keys=["nba3A","nbastlA","nbarebA","nbaastA","nba3B","nbastlB","nbarebB","nbaastB"];
-    var el=document.getElementById(id); if(el) el.addEventListener("input", function(){ markEst(keys[i], false); });
+    var el=document.getElementById(id); if(el) el.addEventListener("input", function(){ markEst(keys[i], "manual"); });
   });
 
   document.getElementById("nba-load-btn").addEventListener("click", loadGames);
@@ -153,8 +158,7 @@
       document.querySelectorAll(".tab").forEach(function(b){ b.classList.remove("active"); });
       btn.classList.add("active");
       var tab = btn.getAttribute("data-tab");
-      document.getElementById("module-futbol").hidden = tab !== "futbol";
-      document.getElementById("module-nba").hidden = tab !== "nba";
+      document.querySelectorAll(".module").forEach(function(m){ m.hidden = m.id !== ("module-" + tab); });
     });
   });
 })();

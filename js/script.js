@@ -6,8 +6,7 @@ function text(id) { return document.getElementById(id).value.trim(); }
 function clamp(n, min, max) { return Math.max(min, Math.min(max, n)); }
 function setVal(id, value) { var el = document.getElementById(id); if (el) el.value = value ?? ""; }
 
-var API_BASE = (window.location.protocol === "file:" || window.location.port !== "3002")
-  ? "http://localhost:3002" : "";
+var API_BASE = window.location.protocol === "file:" ? "http://localhost:3002" : "";
 
 function parseForm(formStr) {
   var parts = (formStr || "").toUpperCase().replace(/,/g, " ").split(/\s+/).filter(Boolean);

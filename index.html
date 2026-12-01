@@ -14,6 +14,8 @@
       <nav class="module-tabs">
         <button type="button" class="tab active" data-tab="futbol">⚽ Fútbol</button>
         <button type="button" class="tab" data-tab="nba">🏀 NBA</button>
+        <button type="button" class="tab" data-tab="backtest">📈 Backtesting</button>
+        <button type="button" class="tab" data-tab="ia">🤖 IA Capturas</button>
       </nav>
     </header>
 
@@ -99,7 +101,7 @@
     <div id="module-nba" class="module" hidden>
     <section class="card">
       <h2>Buscar juego NBA</h2>
-      <p class="hint">Carga próximos juegos NBA desde TheSportsDB (gratis). Selecciona un juego para autocompletar promedios basados en últimos resultados.</p>
+      <p class="hint">Carga próximos juegos NBA desde ESPN (gratis, sin key). Selecciona un juego para autocompletar promedios reales de los últimos 5 partidos.</p>
       <div class="actions">
         <button type="button" id="nba-load-btn">Cargar próximos juegos NBA</button>
         <span id="nba-status" class="status"></span>
@@ -111,7 +113,7 @@
 
     <section class="card">
       <h2>Datos NBA</h2>
-      <p class="hint">Puntos y forma se basan en últimos juegos cuando hay datos. 3PT y robos son <span class="badge-est">estimados</span> por defecto y editables.</p>
+      <p class="hint">Puntos, 3PT, rebotes, asistencias y robos se basan en los últimos 5 juegos cuando hay datos. Si algún dato falta se marca como <span class="badge-est">estimado</span>; todo es editable.</p>
       <form id="nba-form">
         <div class="grid-2">
           <div class="team-block">
@@ -163,8 +165,77 @@
       <div class="summary"><h3>Resumen NBA</h3><p id="nba-summary-text"></p><p class="hint">Estimación estadística/heurística basada en promedios. No garantiza resultados.</p></div>
     </section>
     </div>
+    <div id="module-backtest" class="module" hidden>
+    <section class="card">
+      <h2>Backtesting de resultados pasados</h2>
+      <p class="hint">La app reconstruye cada partido usando solo datos anteriores a ese día y compara lo que habría predicho contra el resultado real. Así se mide si el modelo está caminando bien.</p>
+      <div class="grid-2">
+        <label>Deporte
+          <select id="bt-sport">
+            <option value="football">Fútbol</option>
+            <option value="nba">NBA</option>
+          </select>
+        </label>
+        <label>Competición (fútbol)
+          <select id="bt-competition"><option value="">Cargando...</option></select>
+        </label>
+        <label>Días a analizar (fútbol)
+          <input type="number" id="bt-days" min="7" max="120" value="45">
+        </label>
+        <label>Línea de puntos (NBA)
+          <input type="number" id="bt-line" min="100" step="0.5" value="220.5">
+        </label>
+      </div>
+      <div class="actions">
+        <button type="button" id="bt-run">Analizar partidos pasados</button>
+        <span id="bt-status" class="status"></span>
+      </div>
+    </section>
+
+    <section class="card" id="bt-result-card" hidden>
+      <h2>Resultado del backtest</h2>
+      <div id="bt-summary" class="probability"></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Fecha</th><th>Partido</th><th>Marcador</th><th>Predicción</th><th>Real</th><th>Aciertos</th></tr></thead>
+          <tbody id="bt-rows"></tbody>
+        </table>
+      </div>
+      <p class="hint">Los aciertos se calculan sobre partidos con al menos un partido previo para cada equipo. No garantiza resultados futuros.</p>
+    </section>
+    </div>
+
+    <div id="module-ia" class="module" hidden>
+    <section class="card">
+      <h2>Lector de capturas con IA</h2>
+      <p class="hint">Sube una captura de un análisis/apuesta y la IA extraerá las líneas visibles con su porcentaje. La clave de IA se usa en el servidor, nunca en el navegador.</p>
+      <label>Captura (PNG/JPG)
+        <input type="file" id="ai-file" accept="image/png,image/jpeg,image/webp">
+      </label>
+      <label>Contexto opcional
+        <textarea id="ai-note" rows="3" placeholder="Ej: solo quiero las líneas de córners y tarjetas"></textarea>
+      </label>
+      <div class="actions">
+        <button type="button" id="ai-run">Leer porcentajes</button>
+        <span id="ai-status" class="status"></span>
+      </div>
+    </section>
+
+    <section class="card" id="ai-result-card" hidden>
+      <h2>Líneas detectadas</h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Línea</th><th>Porcentaje</th><th>Texto original</th></tr></thead>
+          <tbody id="ai-rows"></tbody>
+        </table>
+      </div>
+      <p id="ai-note-out" class="hint"></p>
+      <p class="hint">La IA solo extrae lo que aparece en la imagen; no inventa porcentajes. Verifica siempre la captura original.</p>
+    </section>
+    </div>
   </main>
   <script src="js/script.js"></script>
   <script src="js/nba.js"></script>
+  <script src="js/modules.js"></script>
 </body>
 </html>
