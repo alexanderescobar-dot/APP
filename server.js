@@ -980,7 +980,9 @@ app.get("/api/backtest/nba", async (req, res) => {
 const OPENAI_KEY = process.env.OPENAI_API_KEY;
 const OPENAI_MODEL = process.env.OPENAI_MODEL || "gpt-4o-mini";
 const GEMINI_KEY = process.env.GEMINI_API_KEY;
-const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.0-flash";
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
+const GEMINI_FALLBACKS = (process.env.GEMINI_FALLBACK_MODELS || "gemini-3.1-flash-lite,gemini-3.5-flash-lite,gemini-3.8-flash")
+  .split(",").map(m => m.trim()).filter(Boolean);
 
 function aiPrompt(note = "") {
   return "Analiza la captura de pantalla de un análisis deportivo. Extrae TODAS las líneas visibles y el porcentaje asociado a cada una. No inventes porcentajes: si no aparece, usa null. Devuelve SOLO JSON con esta forma: {\"lines\":[{\"label\":\"Nombre de la línea\",\"percent\":\"70%\",\"raw\":\"texto original\"}],\"note\":\"Observación breve\"}. Contexto adicional del usuario: " + note;
@@ -1032,31 +1034,45 @@ async function geminiVision(image, prompt) {
     err.status = 400; throw err;
   }
   const [, mimeType, base64Data] = match;
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(GEMINI_MODEL)}:generateContent?key=${encodeURIComponent(GEMINI_KEY)}`;
-  const response = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      contents: [{ role: "user", parts: [
-        { text: prompt },
-        { inline_data: { mime_type: mimeType, data: base64Data } }
-      ] }],
-      generationConfig: { temperature: 0, responseMimeType: "application/json" }
-    })
-  });
-  const text = await response.text();
-  let data; try { data = JSON.parse(text); } catch { data = { raw: text }; }
-  if (!response.ok) {
-    const err = new Error(data.error?.message || `Gemini ${response.status}`);
-    err.status = response.status; throw err;
+  const models = [...new Set([GEMINI_MODEL, ...GEMINI_FALLBACKS])];
+  let lastErr = null;
+  for (const model of models) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(GEMINI_KEY)}`;
+    try {
+      const response = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [{ role: "user", parts: [
+            { text: prompt },
+            { inline_data: { mime_type: mimeType, data: base64Data } }
+          ] }],
+          generationConfig: { temperature: 0, responseMimeType: "application/json" }
+        })
+      });
+      const text = await response.text();
+      let data; try { data = JSON.parse(text); } catch { data = { raw: text }; }
+      if (!response.ok) {
+        const err = new Error(data.error?.message || `Gemini ${response.status}`);
+        err.status = response.status;
+        if ([404, 429, 503].includes(response.status)) { lastErr = err; continue; }
+        throw err;
+      }
+      const content = (data.candidates?.[0]?.content?.parts || []).map(p => p.text || "").join("");
+      if (!content) {
+        const reason = data.candidates?.[0]?.finishReason || data.promptFeedback?.blockReason || "respuesta vacía";
+        const err = new Error(`Gemini (${model}) no devolvió texto: ` + reason);
+        err.status = 502; lastErr = err; continue;
+      }
+      return content;
+    } catch (e) {
+      if ([404, 429, 503].includes(e.status)) { lastErr = e; continue; }
+      throw e;
+    }
   }
-  const content = (data.candidates?.[0]?.content?.parts || []).map(p => p.text || "").join("");
-  if (!content) {
-    const reason = data.candidates?.[0]?.finishReason || data.promptFeedback?.blockReason || "respuesta vacía";
-    const err = new Error("Gemini no devolvió texto: " + reason);
-    err.status = 502; throw err;
-  }
-  return content;
+  const err = new Error(lastErr?.message || "Ningún modelo de Gemini está disponible ahora mismo.");
+  err.status = lastErr?.status || 502;
+  throw err;
 }
 
 app.post("/api/ai/screenshot", async (req, res) => {
