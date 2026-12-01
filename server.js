@@ -440,7 +440,7 @@ async function espnEvents(monthsBack = 1, monthsForward = 1) {
   const now = new Date();
   const months = [];
   for (let i = -monthsBack; i <= monthsForward; i++) months.push(addMonths(now, i));
-  const data = await Promise.all(months.map(m => espn(`/scoreboard?dates=${yyyymm(m)}`)));
+  const data = await Promise.all(months.map(m => espn(`/scoreboard?dates=${yyyymm(m)}&limit=1000`)));
   const byId = new Map();
   for (const d of data) for (const e of (d.events || [])) byId.set(e.id, mapEspnEvent(e));
   return Array.from(byId.values()).sort((a, b) => new Date(a.date) - new Date(b.date));
