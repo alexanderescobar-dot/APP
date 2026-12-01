@@ -240,7 +240,8 @@
       });
       el("ai-note-out").textContent = data.note || "";
       el("ai-result-card").hidden = false;
-      setStatus("ai-status", "Listo: " + (data.lines || []).length + " líneas detectadas.");
+      var provider = data.provider === "gemini" ? " · Gemini" : data.provider === "openai" ? " · OpenAI" : "";
+      setStatus("ai-status", "Listo: " + (data.lines || []).length + " líneas detectadas" + provider + ".");
     } catch(e){
       setStatus("ai-status", "Error: " + e.message, true);
     }

@@ -81,12 +81,18 @@ app.use((req, res, next) => {
 });
 app.use(express.json({ limit: "12mb" }));
 
-app.get("/api/health", (req, res) => res.json({
-  ok: true,
-  hasFDToken: !!TOKEN && TOKEN !== "PEGA_AQUI_TU_TOKEN",
-  hasAFKey: !!AF_KEY && AF_KEY !== "PEGA_AQUI_TU_KEY",
-  hasOpenAI: !!process.env.OPENAI_API_KEY && process.env.OPENAI_API_KEY !== "PEGA_AQUI_TU_KEY_OPENAI"
-}));
+app.get("/api/health", (req, res) => {
+  const hasOpenAI = !!process.env.OPENAI_API_KEY && process.env.OPENAI_API_KEY !== "PEGA_AQUI_TU_KEY_OPENAI";
+  const hasGemini = !!process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== "PEGA_AQUI_TU_KEY_GEMINI";
+  res.json({
+    ok: true,
+    hasFDToken: !!TOKEN && TOKEN !== "PEGA_AQUI_TU_TOKEN",
+    hasAFKey: !!AF_KEY && AF_KEY !== "PEGA_AQUI_TU_KEY",
+    hasOpenAI,
+    hasGemini,
+    aiProvider: hasGemini ? "gemini" : hasOpenAI ? "openai" : null
+  });
+});
 
 function ensureFD(res) {
   if (!TOKEN || TOKEN === "PEGA_AQUI_TU_TOKEN") { res.status(500).json({ error: "Falta FOOTBALL_DATA_TOKEN en .env" }); return false; }
@@ -973,44 +979,102 @@ app.get("/api/backtest/nba", async (req, res) => {
 
 const OPENAI_KEY = process.env.OPENAI_API_KEY;
 const OPENAI_MODEL = process.env.OPENAI_MODEL || "gpt-4o-mini";
+const GEMINI_KEY = process.env.GEMINI_API_KEY;
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.0-flash";
+
+function aiPrompt(note = "") {
+  return "Analiza la captura de pantalla de un análisis deportivo. Extrae TODAS las líneas visibles y el porcentaje asociado a cada una. No inventes porcentajes: si no aparece, usa null. Devuelve SOLO JSON con esta forma: {\"lines\":[{\"label\":\"Nombre de la línea\",\"percent\":\"70%\",\"raw\":\"texto original\"}],\"note\":\"Observación breve\"}. Contexto adicional del usuario: " + note;
+}
+
+function parseAiContent(content) {
+  const cleaned = String(content || "").replace(/```json/gi, "").replace(/```/g, "").trim();
+  let parsed;
+  try { parsed = JSON.parse(cleaned); }
+  catch {
+    const err = new Error("La IA no devolvió JSON válido.");
+    err.raw = String(content || "").slice(0, 600);
+    throw err;
+  }
+  const lines = (parsed.lines || []).map(l => ({
+    label: String(l.label || l.linea || l.name || ""),
+    percent: String(l.percent ?? l.porcentaje ?? l.value ?? ""),
+    raw: String(l.raw || l.texto || "")
+  }));
+  return { lines, note: String(parsed.note || parsed.nota || "") };
+}
+
+async function openaiVision(image, prompt) {
+  const response = await fetch("https://api.openai.com/v1/chat/completions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Authorization": `Bearer ${OPENAI_KEY}` },
+    body: JSON.stringify({
+      model: OPENAI_MODEL,
+      temperature: 0,
+      messages: [{ role: "user", content: [
+        { type: "text", text: prompt },
+        { type: "image_url", image_url: { url: image } }
+      ] }]
+    })
+  });
+  const text = await response.text();
+  let data; try { data = JSON.parse(text); } catch { data = { raw: text }; }
+  if (!response.ok) {
+    const err = new Error(data.error?.message || `OpenAI ${response.status}`);
+    err.status = response.status; throw err;
+  }
+  return data.choices?.[0]?.message?.content || "";
+}
+
+async function geminiVision(image, prompt) {
+  const match = String(image).match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+  if (!match) {
+    const err = new Error("Formato de imagen no válido.");
+    err.status = 400; throw err;
+  }
+  const [, mimeType, base64Data] = match;
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(GEMINI_MODEL)}:generateContent?key=${encodeURIComponent(GEMINI_KEY)}`;
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      contents: [{ role: "user", parts: [
+        { text: prompt },
+        { inline_data: { mime_type: mimeType, data: base64Data } }
+      ] }],
+      generationConfig: { temperature: 0, responseMimeType: "application/json" }
+    })
+  });
+  const text = await response.text();
+  let data; try { data = JSON.parse(text); } catch { data = { raw: text }; }
+  if (!response.ok) {
+    const err = new Error(data.error?.message || `Gemini ${response.status}`);
+    err.status = response.status; throw err;
+  }
+  const content = (data.candidates?.[0]?.content?.parts || []).map(p => p.text || "").join("");
+  if (!content) {
+    const reason = data.candidates?.[0]?.finishReason || data.promptFeedback?.blockReason || "respuesta vacía";
+    const err = new Error("Gemini no devolvió texto: " + reason);
+    err.status = 502; throw err;
+  }
+  return content;
+}
 
 app.post("/api/ai/screenshot", async (req, res) => {
   try {
-    if (!OPENAI_KEY || OPENAI_KEY === "PEGA_AQUI_TU_KEY_OPENAI") {
-      return res.status(500).json({ error: "Falta OPENAI_API_KEY en .env para leer capturas con IA." });
+    const hasGemini = !!GEMINI_KEY && GEMINI_KEY !== "PEGA_AQUI_TU_KEY_GEMINI";
+    const hasOpenAI = !!OPENAI_KEY && OPENAI_KEY !== "PEGA_AQUI_TU_KEY_OPENAI";
+    if (!hasGemini && !hasOpenAI) {
+      return res.status(500).json({ error: "Falta GEMINI_API_KEY o OPENAI_API_KEY en .env para leer capturas con IA." });
     }
     const { image, note = "" } = req.body || {};
     if (!image || !String(image).startsWith("data:image/")) {
       return res.status(400).json({ error: "Debes adjuntar una imagen (PNG/JPG)." });
     }
-    const prompt = "Analiza la captura de pantalla de un análisis deportivo. Extrae TODAS las líneas visibles y el porcentaje asociado a cada una. No inventes porcentajes: si no aparece, usa null. Devuelve SOLO JSON con esta forma: {\"lines\":[{\"label\":\"Nombre de la línea\",\"percent\":\"70%\",\"raw\":\"texto original\"}],\"note\":\"Observación breve\"}. Contexto adicional del usuario: " + note;
-    const response = await fetch("https://api.openai.com/v1/chat/completions", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "Authorization": `Bearer ${OPENAI_KEY}` },
-      body: JSON.stringify({
-        model: OPENAI_MODEL,
-        temperature: 0,
-        messages: [{ role: "user", content: [
-          { type: "text", text: prompt },
-          { type: "image_url", image_url: { url: image } }
-        ] }]
-      })
-    });
-    const text = await response.text();
-    let data; try { data = JSON.parse(text); } catch { data = { raw: text }; }
-    if (!response.ok) {
-      return res.status(response.status).json({ error: data.error?.message || `OpenAI ${response.status}` });
-    }
-    const content = data.choices?.[0]?.message?.content || "";
-    const cleaned = String(content).replace(/```json/gi, "").replace(/```/g, "").trim();
-    let parsed; try { parsed = JSON.parse(cleaned); } catch { return res.status(502).json({ error: "La IA no devolvió JSON válido.", raw: content.slice(0, 600) }); }
-    const lines = (parsed.lines || []).map(l => ({
-      label: String(l.label || l.linea || l.name || ""),
-      percent: String(l.percent ?? l.porcentaje ?? l.value ?? ""),
-      raw: String(l.raw || l.texto || "")
-    }));
-    res.json({ lines, note: String(parsed.note || parsed.nota || "") });
-  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
+    const prompt = aiPrompt(note);
+    const content = hasGemini ? await geminiVision(image, prompt) : await openaiVision(image, prompt);
+    const result = parseAiContent(content);
+    res.json({ ...result, provider: hasGemini ? "gemini" : "openai" });
+  } catch (e) { res.status(e.status || 500).json({ error: e.message, raw: e.raw }); }
 });
 
 app.listen(PORT, () => { console.log(`FutbolStats Calc corriendo en http://localhost:${PORT}`); });
