@@ -31,10 +31,18 @@
     el("bt-summary").appendChild(d);
   }
 
+  var btMatches = [];
+
   async function loadBtCompetitions(){
+    var sel = el("bt-competition");
+    if (el("bt-sport").value === "nba") {
+      sel.innerHTML = '<option value="NBA">NBA</option>';
+      el("bt-nba-lines").hidden = false;
+      return;
+    }
+    el("bt-nba-lines").hidden = true;
     try {
       var data = await fetchJson("/api/competitions");
-      var sel = el("bt-competition");
       sel.innerHTML = "";
       (data.competitions || []).forEach(function(c){
         var opt = document.createElement("option");
@@ -42,61 +50,174 @@
         opt.textContent = c.name + (c.area ? " (" + c.area + ")" : "");
         sel.appendChild(opt);
       });
-      if(!sel.options.length) sel.innerHTML = "<option value=''>Sin competiciones</option>";
+      if(!sel.options.length) sel.innerHTML = '<option value="">Sin competiciones</option>';
     } catch(e){
       setStatus("bt-status", "No se pudieron cargar competiciones: " + e.message, true);
     }
   }
 
-  function renderBacktest(data, sport){
-    var box = el("bt-summary"); box.innerHTML = "";
-    var s = data.summary || {};
-    if(sport === "football"){
-      addProb(box, "Partidos analizados", s.total, "");
-      addProb(box, "Aciertos 1X2", fmt(s.acc1X2, 1), "%");
-      addProb(box, "Aciertos BTTS", fmt(s.accBTTS, 1), "%");
-      addProb(box, "Aciertos Over/Under 2.5", fmt(s.accOU25, 1), "%");
-    } else {
-      addProb(box, "Partidos analizados", s.total, "");
-      addProb(box, "Aciertos ganador", fmt(s.accWinner, 1), "%");
-      addProb(box, "Aciertos Over/Under " + fmt(data.line, 1), fmt(s.accOU, 1), "%");
-    }
-
-    var body = el("bt-rows"); body.innerHTML = "";
-    (data.rows || []).forEach(function(r){
-      var tr = document.createElement("tr");
-      var d = new Date(r.date);
-      var ds = isNaN(d) ? r.date : d.toLocaleDateString();
-      addCell(tr, ds);
-      addCell(tr, r.match);
-      addCell(tr, r.score);
-      if(sport === "football"){
-        addCell(tr, r.pick + " (" + fmt(r.probs.L,1) + "/" + fmt(r.probs.E,1) + "/" + fmt(r.probs.V,1) + "%)");
-        addCell(tr, r.actual);
-        addCell(tr, "1X2 " + (r.hit1X2 ? "✓" : "✗") + " · BTTS " + (r.hitBTTS ? "✓" : "✗") + " · O2.5 " + (r.hitOU25 ? "✓" : "✗"));
-      } else {
-        addCell(tr, r.pick + " (" + fmt(r.winProb,1) + "%) · total " + fmt(r.expectedTotal,1));
-        addCell(tr, r.actual + " · total " + r.totalActual);
-        addCell(tr, "Ganador " + (r.hitWinner ? "✓" : "✗") + " · " + r.ouPred + " " + (r.hitOU ? "✓" : "✗"));
-      }
-      body.appendChild(tr);
+  function renderBtMatches(){
+    var q = (el("bt-search").value || "").toLowerCase();
+    var list = el("bt-matches");
+    list.innerHTML = "";
+    var filtered = btMatches.filter(function(m){
+      if(!q) return true;
+      var hay = ((m.homeTeam?.name || "") + " " + (m.awayTeam?.name || "") + " " +
+        (m.homeTeam?.shortName || "") + " " + (m.awayTeam?.shortName || "")).toLowerCase();
+      return hay.indexOf(q) !== -1;
     });
-    el("bt-result-card").hidden = false;
+    if(!filtered.length){
+      list.innerHTML = '<div class="status">No hay partidos para ese filtro. Aumenta los días o carga de nuevo.</div>';
+      return;
+    }
+    filtered.forEach(function(m){
+      var date = new Date(m.utcDate);
+      var ds = isNaN(date) ? m.utcDate : date.toLocaleString();
+      var score = m.score ? (m.score.home + " - " + m.score.away) : "";
+      var item = document.createElement("div");
+      item.className = "match-item";
+      item.innerHTML = '<div><div class="match-teams">' + (m.homeTeam?.name || "Local") + ' vs ' + (m.awayTeam?.name || "Visitante") + '</div>' +
+        '<div class="match-meta">' + ds + ' · ' + (m.competition?.name || "") + ' · ' + score + '</div></div>' +
+        '<button type="button" class="secondary">Ver análisis</button>';
+      item.querySelector("button").addEventListener("click", function(){ selectBtMatch(m.id); });
+      list.appendChild(item);
+    });
   }
 
-  async function runBacktest(){
+  async function loadBtMatches(){
     var sport = el("bt-sport").value;
-    setStatus("bt-status", "Analizando partidos pasados...");
+    var comp = sport === "nba" ? "NBA" : el("bt-competition").value;
+    if(!comp){ setStatus("bt-status", "Selecciona una competición.", true); return; }
+    setStatus("bt-status", "Cargando partidos pasados...");
     try {
-      var url = sport === "football"
-        ? "/api/backtest/football?competition=" + encodeURIComponent(el("bt-competition").value || "PL") + "&days=" + encodeURIComponent(el("bt-days").value || 45)
-        : "/api/backtest/nba?line=" + encodeURIComponent(el("bt-line").value || 220.5);
+      var url = "/api/history/matches?competition=" + encodeURIComponent(comp) +
+        "&days=" + encodeURIComponent(el("bt-days").value || 30);
       var data = await fetchJson(url);
-      renderBacktest(data, sport);
-      setStatus("bt-status", "Listo: " + (data.summary?.total || 0) + " partidos analizados.");
+      btMatches = data.matches || [];
+      el("bt-selected").hidden = true;
+      el("bt-result-card").hidden = true;
+      renderBtMatches();
+      setStatus("bt-status", btMatches.length
+        ? ("Se cargaron " + btMatches.length + " partidos pasados.")
+        : "No hay partidos en ese rango. Aumenta los días.");
     } catch(e){
       setStatus("bt-status", "Error: " + e.message, true);
     }
+  }
+
+  async function selectBtMatch(id){
+    var sport = el("bt-sport").value;
+    setStatus("bt-status", "Reconstruyendo el análisis previo al partido...");
+    try {
+      var url = "/api/backtest/match?sport=" + sport + "&matchId=" + encodeURIComponent(id);
+      if(sport === "football"){
+        url += "&competition=" + encodeURIComponent(el("bt-competition").value);
+      } else {
+        ["linePts","line3","lineStl","lineReb","lineAst"].forEach(function(k){
+          url += "&" + k + "=" + encodeURIComponent(el("bt-" + k).value);
+        });
+      }
+      var data = await fetchJson(url);
+      renderBtResult(data, sport);
+      setStatus("bt-status", "Análisis listo.");
+    } catch(e){
+      setStatus("bt-status", "Error: " + e.message, true);
+    }
+  }
+
+  function addStatRow(label, va, vb){
+    var tr = document.createElement("tr");
+    addCell(tr, label); addCell(tr, va); addCell(tr, vb);
+    el("bt-stats-rows").appendChild(tr);
+  }
+
+  function addRealRow(label, va, vb, total){
+    var tr = document.createElement("tr");
+    addCell(tr, label); addCell(tr, va); addCell(tr, vb); addCell(tr, total);
+    el("bt-real-rows").appendChild(tr);
+  }
+
+  function renderBtResult(data, sport){
+    var m = data.match || {};
+    var d = new Date(m.utcDate);
+    var ds = isNaN(d) ? m.utcDate : d.toLocaleString();
+    var score = data.actual ? (data.actual.home + " - " + data.actual.away) : "-";
+
+    var selected = el("bt-selected");
+    selected.hidden = false;
+    selected.innerHTML = "<strong>Partido:</strong> " + (m.homeTeam?.name || "Local") + " vs " + (m.awayTeam?.name || "Visitante") +
+      "<br><span class='hint'>" + ds + " · " + (m.competition?.name || "") + " · Marcador: " + score + "</span>" +
+      (data.note ? "<br><span class='hint'>" + data.note + "</span>" : "");
+
+    var box = el("bt-summary"); box.innerHTML = "";
+    var s = data.summary || {};
+    addProb(box, "Pronósticos correctos", (s.correct || 0) + "/" + (s.checked || 0), "");
+    addProb(box, "Efectividad", fmt(s.acc, 1), "%");
+    addProb(box, "Mejor línea cumplida", s.bestHit ? fmt(s.bestHit.probability, 1) : "-", s.bestHit ? "%" : "");
+    addProb(box, "Marcador real", score, "");
+    el("bt-note").textContent = s.bestHit
+      ? ("Línea cumplida con mayor probabilidad: " + s.bestHit.option + " (" + fmt(s.bestHit.probability, 1) + "%).")
+      : "No hay líneas verificables para este partido.";
+
+    el("bt-th-home").textContent = (data.home?.name || "Local") + " (Local)";
+    el("bt-th-away").textContent = (data.away?.name || "Visitante") + " (Visitante)";
+    var statsBody = el("bt-stats-rows"); statsBody.innerHTML = "";
+    if(sport === "football"){
+      addStatRow("Partidos analizados", data.home?.played, data.away?.played);
+      addStatRow("Victorias", data.home?.wins, data.away?.wins);
+      addStatRow("Empates", data.home?.draws, data.away?.draws);
+      addStatRow("Derrotas", data.home?.losses, data.away?.losses);
+      addStatRow("Goles a favor", data.home?.gf, data.away?.gf);
+      addStatRow("Goles en contra", data.home?.ga, data.away?.ga);
+      addStatRow("Prom. goles a favor", fmt(data.home?.avgGF, 2), fmt(data.away?.avgGF, 2));
+      addStatRow("Prom. goles en contra", fmt(data.home?.avgGA, 2), fmt(data.away?.avgGA, 2));
+      addStatRow("% victorias", fmt(data.home?.winPct, 1) + "%", fmt(data.away?.winPct, 1) + "%");
+      addStatRow("Forma", data.home?.form, data.away?.form);
+    } else {
+      addStatRow("Juegos analizados", data.home?.played, data.away?.played);
+      addStatRow("Victorias", data.home?.wins, data.away?.wins);
+      addStatRow("Derrotas", data.home?.losses, data.away?.losses);
+      addStatRow("Prom. puntos a favor", fmt(data.home?.avgPF, 1), fmt(data.away?.avgPF, 1));
+      addStatRow("Prom. puntos en contra", fmt(data.home?.avgPA, 1), fmt(data.away?.avgPA, 1));
+      addStatRow("Prom. 3PT", fmt(data.home?.threePT, 1), fmt(data.away?.threePT, 1));
+      addStatRow("Prom. robos", fmt(data.home?.steals, 1), fmt(data.away?.steals, 1));
+      addStatRow("Prom. rebotes", fmt(data.home?.rebounds, 1), fmt(data.away?.rebounds, 1));
+      addStatRow("Prom. asistencias", fmt(data.home?.assists, 1), fmt(data.away?.assists, 1));
+      addStatRow("Forma", data.home?.form, data.away?.form);
+    }
+
+    var rowsBody = el("bt-rows"); rowsBody.innerHTML = "";
+    (data.rows || []).forEach(function(r){
+      var tr = document.createElement("tr");
+      tr.className = r.status === "hit" ? "hit-row" : r.status === "miss" ? "miss-row" : "unknown-row";
+      addCell(tr, r.group);
+      addCell(tr, r.option + (r.isTop ? " ⭐" : ""));
+      addCell(tr, r.probability == null ? "-" : fmt(r.probability, 1) + "%");
+      addCell(tr, r.actual);
+      addCell(tr, r.status === "hit" ? "✔ cumplido" : r.status === "miss" ? "✘ fallado" : "— sin dato");
+      rowsBody.appendChild(tr);
+    });
+
+    el("bt-real-home").textContent = data.home?.name || "Local";
+    el("bt-real-away").textContent = data.away?.name || "Visitante";
+    var realBody = el("bt-real-rows"); realBody.innerHTML = "";
+    var st = data.actualStats || {};
+    if(sport === "football" && st.home){
+      addRealRow("Tiros", st.home.shots, st.away.shots, st.totals?.shots);
+      addRealRow("Córners", st.home.corners, st.away.corners, st.totals?.corners);
+      addRealRow("Tarjetas amarillas", st.home.yellow, st.away.yellow, null);
+      addRealRow("Tarjetas rojas", st.home.red, st.away.red, null);
+      addRealRow("Tarjetas totales", null, null, st.totals?.cards);
+    } else if(sport === "nba" && st.home){
+      addRealRow("Puntos", data.actual?.home, data.actual?.away, (data.actual?.home || 0) + (data.actual?.away || 0));
+      addRealRow("3PT", st.home?.threePT, st.away?.threePT, null);
+      addRealRow("Robos", st.home?.steals, st.away?.steals, null);
+      addRealRow("Rebotes", st.home?.rebounds, st.away?.rebounds, null);
+      addRealRow("Asistencias", st.home?.assists, st.away?.assists, null);
+    } else {
+      addRealRow("Estadísticas reales", "Sin dato", "Sin dato", "-");
+    }
+    el("bt-result-card").hidden = false;
   }
 
   function fileToDataURL(file){
@@ -135,7 +256,16 @@
     }
   }
 
-  el("bt-run").addEventListener("click", runBacktest);
+  el("bt-load").addEventListener("click", loadBtMatches);
+  el("bt-search").addEventListener("input", renderBtMatches);
+  el("bt-sport").addEventListener("change", function(){
+    btMatches = [];
+    el("bt-matches").innerHTML = "";
+    el("bt-selected").hidden = true;
+    el("bt-result-card").hidden = true;
+    setStatus("bt-status", "");
+    loadBtCompetitions();
+  });
   el("ai-run").addEventListener("click", runAi);
   loadBtCompetitions();
 })();

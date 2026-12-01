@@ -162,6 +162,76 @@ app.get("/api/matches", async (req, res) => {
   } catch (e) { res.status(e.status || 500).json({ error: e.message, details: e.details }); }
 });
 
+app.get("/api/history/matches", async (req, res) => {
+  try {
+    const { competition = "PL", days = "7" } = req.query;
+    const n = clampB(parseInt(days, 10) || 7, 1, 120);
+
+    if (competition === "NBA") {
+      const events = await espnEvents(1, 0);
+      const since = new Date(); since.setDate(since.getDate() - n);
+      const matches = events
+        .filter(e => e.completed && e.scoreHome != null && e.scoreAway != null && new Date(e.date) >= since)
+        .sort((a, b) => new Date(b.date) - new Date(a.date))
+        .map(e => ({
+          id: e.id, utcDate: e.date, status: "FINISHED",
+          competition: { name: "NBA", code: "NBA" },
+          homeTeam: { id: e.home.id, name: e.home.name, logo: e.home.logo },
+          awayTeam: { id: e.away.id, name: e.away.name, logo: e.away.logo },
+          score: { home: e.scoreHome, away: e.scoreAway }
+        }));
+      return res.json({ matches, source: "ESPN" });
+    }
+
+    if (competition === "LIGAPRO") {
+      if (!ensureAF(res)) return;
+      const to = new Date("2024-12-31T23:59:59Z");
+      const from = new Date(to); from.setDate(from.getDate() - n);
+      const data = await af(`/fixtures?league=${AF_LIGAPRO_ID}&season=${AF_LIGAPRO_SEASON}&from=${toDateStr(from)}&to=${toDateStr(to)}`);
+      const matches = (data.response || [])
+        .filter(f => ["FT", "AET", "PEN"].includes(f.fixture?.status?.short))
+        .sort((a, b) => new Date(b.fixture?.date) - new Date(a.fixture?.date))
+        .map(f => ({
+          id: f.fixture?.id, utcDate: f.fixture?.date, status: "FINISHED",
+          competition: { name: "LigaPro Serie A", code: "LIGAPRO" },
+          homeTeam: { id: f.teams?.home?.id, name: f.teams?.home?.name, crest: f.teams?.home?.logo },
+          awayTeam: { id: f.teams?.away?.id, name: f.teams?.away?.name, crest: f.teams?.away?.logo },
+          score: { home: f.goals?.home, away: f.goals?.away }
+        }))
+        .filter(m => m.score.home != null && m.score.away != null);
+      return res.json({ matches, source: "API-Football 2024", note: "LigaPro usa temporada 2024 por el plan gratis." });
+    }
+
+    if (!ensureFD(res)) return;
+    const to = new Date();
+    const from = new Date(to); from.setDate(from.getDate() - n);
+    const data = await fd(`/competitions/${encodeURIComponent(competition)}/matches?status=FINISHED&dateFrom=${toDateStr(from)}&dateTo=${toDateStr(to)}`);
+    const matches = (data.matches || [])
+      .filter(m => m.score?.fullTime?.home != null && m.score?.fullTime?.away != null)
+      .sort((a, b) => new Date(b.utcDate) - new Date(a.utcDate))
+      .map(m => ({
+        id: m.id, utcDate: m.utcDate, status: "FINISHED", matchday: m.matchday,
+        competition: { name: m.competition?.name, code: m.competition?.code, id: m.competition?.id },
+        homeTeam: { id: m.homeTeam?.id, name: m.homeTeam?.name, shortName: m.homeTeam?.shortName, crest: m.homeTeam?.crest },
+        awayTeam: { id: m.awayTeam?.id, name: m.awayTeam?.name, shortName: m.awayTeam?.shortName, crest: m.awayTeam?.crest },
+        score: { home: m.score.fullTime.home, away: m.score.fullTime.away }
+      }));
+    res.json({ matches, source: "football-data.org" });
+  } catch (e) { res.status(e.status || 500).json({ error: e.message, details: e.details }); }
+});
+
+function parseFormRatio(formStr) {
+  const parts = String(formStr || "").toUpperCase().replace(/,/g, " ").split(/\s+/)
+    .filter(p => ["G", "W", "E", "D", "P", "L"].indexOf(p) !== -1).slice(0, 5);
+  let points = 0;
+  for (const p of parts) {
+    if (p === "G" || p === "W") points += 3;
+    else if (p === "E" || p === "D") points += 1;
+  }
+  const max = parts.length * 3;
+  return max ? points / max : 0;
+}
+
 function computeTeamStatsFD(teamId, matches, teamName) {
   const finished = (matches || []).filter(m => m.status === "FINISHED" || m.status === "AWARDED");
   const last = finished.slice(-5);
@@ -177,7 +247,7 @@ function computeTeamStatsFD(teamId, matches, teamName) {
     else { draws++; form.push("E"); }
   }
   const played = wins + draws + losses;
-  return { name: teamName, played, wins, draws, losses, gf, ga, avgGF: played ? gf/played:0, avgGA: played ? ga/played:0, winPct: played ? wins/played*100:0, drawPct: played ? draws/played*100:0, lossPct: played ? losses/played*100:0, form: form.join("-") || "N/A", sourceMatches: played };
+  return { name: teamName, played, wins, draws, losses, gf, ga, avgGF: played ? gf/played:0, avgGA: played ? ga/played:0, winPct: played ? wins/played*100:0, drawPct: played ? draws/played*100:0, lossPct: played ? losses/played*100:0, form: form.join("-") || "N/A", formRatio: parseFormRatio(form.join("-")), sourceMatches: played };
 }
 
 function computeTeamStatsAF(teamId, fixtures, teamName) {
@@ -195,7 +265,7 @@ function computeTeamStatsAF(teamId, fixtures, teamName) {
     else { draws++; form.push("E"); }
   }
   const played = wins + draws + losses;
-  return { name: teamName, played, wins, draws, losses, gf, ga, avgGF: played ? gf/played:0, avgGA: played ? ga/played:0, winPct: played ? wins/played*100:0, drawPct: played ? draws/played*100:0, lossPct: played ? losses/played*100:0, form: form.join("-") || "N/A", sourceMatches: played };
+  return { name: teamName, played, wins, draws, losses, gf, ga, avgGF: played ? gf/played:0, avgGA: played ? ga/played:0, winPct: played ? wins/played*100:0, drawPct: played ? draws/played*100:0, lossPct: played ? losses/played*100:0, form: form.join("-") || "N/A", formRatio: parseFormRatio(form.join("-")), sourceMatches: played };
 }
 
 app.get("/api/match-analysis", async (req, res) => {
@@ -211,8 +281,8 @@ app.get("/api/match-analysis", async (req, res) => {
       const homeId = f.teams?.home?.id; const awayId = f.teams?.away?.id;
       const homeName = f.teams?.home?.name || "Local"; const awayName = f.teams?.away?.name || "Visitante";
       const [homeFx, awayFx] = await Promise.all([
-        af(`/fixtures?team=${homeId}&league=${AF_LIGAPRO_ID}&season=${AF_LIGAPRO_SEASON}&last=10`),
-        af(`/fixtures?team=${awayId}&league=${AF_LIGAPRO_ID}&season=${AF_LIGAPRO_SEASON}&last=10`)
+        af(`/fixtures?team=${homeId}&league=${AF_LIGAPRO_ID}&season=${AF_LIGAPRO_SEASON}&from=2024-01-01&to=2024-12-31`),
+        af(`/fixtures?team=${awayId}&league=${AF_LIGAPRO_ID}&season=${AF_LIGAPRO_SEASON}&from=2024-01-01&to=2024-12-31`)
       ]);
       const home = computeTeamStatsAF(homeId, homeFx.response || [], homeName);
       const away = computeTeamStatsAF(awayId, awayFx.response || [], awayName);
@@ -264,6 +334,90 @@ async function espn(pathname) {
 
 function yyyymm(d) { return d.toISOString().slice(0, 7).replace("-", ""); }
 function addMonths(d, n) { const x = new Date(d); x.setMonth(x.getMonth() + n); return x; }
+
+const ESPN_SOCCER_BASE = "https://site.api.espn.com/apis/site/v2/sports/soccer/all";
+
+async function espnSoccer(pathname) {
+  const key = `espn-soccer:${pathname}`;
+  const cached = getCache(key);
+  if (cached) return cached;
+  const res = await fetch(`${ESPN_SOCCER_BASE}${pathname}`);
+  const text = await res.text();
+  let data; try { data = JSON.parse(text); } catch { data = { raw: text }; }
+  if (!res.ok) { const err = new Error(data.message || `ESPN soccer ${res.status}`); err.status = res.status; throw err; }
+  setCache(key, data);
+  return data;
+}
+
+function normTeamName(value) {
+  const noise = new Set(["ac", "afc", "fc", "cf", "sc", "ss", "as", "cd", "club", "calcio"]);
+  return String(value || "")
+    .toLowerCase()
+    .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]+/g, " ")
+    .split(/\s+/).filter(Boolean).filter(w => !noise.has(w)).join("");
+}
+
+function soccerStat(teamBox, names) {
+  const list = teamBox?.statistics || [];
+  for (const name of names) {
+    const s = list.find(x => x.name === name || x.label === name || x.abbreviation === name);
+    const raw = s?.displayValue ?? s?.value;
+    if (raw != null && raw !== "--") return Number(raw);
+  }
+  return null;
+}
+
+async function espnActualFootballStats(match) {
+  try {
+    const dateKey = String(match.utcDate || "").slice(0, 10).replace(/-/g, "");
+    if (!dateKey) return null;
+    const board = await espnSoccer(`/scoreboard?dates=${dateKey}`);
+    const homeKey = normTeamName(match.homeTeam?.name);
+    const awayKey = normTeamName(match.awayTeam?.name);
+    let event = (board.events || []).find(e => {
+      const c = e.competitions?.[0] || {};
+      const h = c.competitors?.find(x => x.homeAway === "home")?.team?.displayName;
+      const a = c.competitors?.find(x => x.homeAway === "away")?.team?.displayName;
+      return normTeamName(h) === homeKey && normTeamName(a) === awayKey;
+    });
+    if (!event) {
+      event = (board.events || []).find(e => {
+        const k = normTeamName(e.name);
+        return homeKey && awayKey && k.indexOf(homeKey) !== -1 && k.indexOf(awayKey) !== -1;
+      });
+    }
+    if (!event) return null;
+    const summary = await espnSoccer(`/summary?event=${encodeURIComponent(event.id)}`);
+    const teams = summary.boxscore?.teams || [];
+    const findTeam = key => teams.find(t => normTeamName(t.team?.displayName || t.team?.shortDisplayName) === key);
+    const hb = findTeam(homeKey);
+    const ab = findTeam(awayKey);
+    if (!hb || !ab) return null;
+    const read = tb => ({
+      shots: soccerStat(tb, ["totalShots", "shots", "SHOTS"]),
+      corners: soccerStat(tb, ["wonCorners", "corners", "Corner Kicks"]),
+      yellow: soccerStat(tb, ["yellowCards", "Yellow Cards"]),
+      red: soccerStat(tb, ["redCards", "Red Cards"])
+    });
+    const home = read(hb);
+    const away = read(ab);
+    const sum = key => (home[key] != null && away[key] != null) ? home[key] + away[key] : null;
+    return {
+      source: "ESPN",
+      eventId: event.id,
+      home, away,
+      totals: {
+        shots: sum("shots"),
+        corners: sum("corners"),
+        cards: (home.yellow != null && home.red != null && away.yellow != null && away.red != null)
+          ? home.yellow + home.red + away.yellow + away.red : null
+      }
+    };
+  } catch (e) {
+    return null;
+  }
+}
 
 function mapEspnEvent(e) {
   const c = e.competitions?.[0] || {};
@@ -446,12 +600,338 @@ function nbaModel(a, b) {
   return { expHome, expAway, total: expHome + expAway, homeWin, awayWin: 100 - homeWin };
 }
 
+/* ---------- Reconstrucción de un partido ya jugado ---------- */
+
+function strengthExact(t) {
+  const gd = clampB((t.avgGF - t.avgGA + 3) / 6, 0, 1);
+  const win = t.played ? t.wins / t.played : 0;
+  return win * 0.45 + gd * 0.35 + (t.formRatio || 0) * 0.20;
+}
+
+function calc1X2Exact(a, b) {
+  const sa = strengthExact(a) + 0.03;
+  const sb = strengthExact(b);
+  const avgDraw = ((a.played ? a.draws / a.played : 0) + (b.played ? b.draws / b.played : 0)) / 2;
+  const drawProb = clampB(avgDraw * 100, 18, 35);
+  const remaining = 100 - drawProb;
+  const total = sa + sb || 1;
+  const homeProb = remaining * (sa / total);
+  const awayProb = remaining - homeProb;
+  const sum = homeProb + drawProb + awayProb;
+  return { home: homeProb / sum * 100, draw: drawProb / sum * 100, away: awayProb / sum * 100 };
+}
+
+function poissonOverExact(lambda, line) {
+  const threshold = Math.floor(line);
+  let cum = 0;
+  for (let k = 0; k <= threshold; k++) cum += poissonB(k, lambda);
+  return { over: (1 - cum) * 100, under: cum * 100 };
+}
+
+function goalMarketsExact(a, b) {
+  const lambdaH = Math.max(0.05, a.avgGF * 0.7 + b.avgGA * 0.3);
+  const lambdaA = Math.max(0.05, b.avgGF * 0.7 + a.avgGA * 0.3);
+  const maxGoals = 10;
+  const pH = [], pA = [];
+  for (let i = 0; i <= maxGoals; i++) { pH.push(poissonB(i, lambdaH)); pA.push(poissonB(i, lambdaA)); }
+  const totalDist = Array(21).fill(0);
+  let bttsYes = 0;
+  for (let h = 0; h <= maxGoals; h++) {
+    for (let aw = 0; aw <= maxGoals; aw++) {
+      const p = pH[h] * pA[aw];
+      const t = h + aw;
+      if (t <= 20) totalDist[t] += p;
+      if (h >= 1 && aw >= 1) bttsYes += p;
+    }
+  }
+  let under15 = 0, under25 = 0;
+  for (let t = 0; t <= 20; t++) {
+    if (t <= 1) under15 += totalDist[t];
+    if (t <= 2) under25 += totalDist[t];
+  }
+  return {
+    lambdaH, lambdaA, expectedTotal: lambdaH + lambdaA,
+    bttsYes: bttsYes * 100, bttsNo: (1 - bttsYes) * 100,
+    over15: (1 - under15) * 100, under15: under15 * 100,
+    over25: (1 - under25) * 100, under25: under25 * 100
+  };
+}
+
+function buildFootballAnalysis(a, b, defaults, lines) {
+  const p1x2 = calc1X2Exact(a, b);
+  const goals = goalMarketsExact(a, b);
+  const est = {
+    shots: defaults?.shots ?? 12.8, corners: defaults?.corners ?? 5.0,
+    yellow: defaults?.yellow ?? 2.0, red: defaults?.red ?? 0.10
+  };
+  const expCards = est.yellow * 2 + est.red * 2;
+  const expShots = est.shots * 2;
+  const expCorners = est.corners * 2;
+  const cards = { line: lines.cards, expected: expCards, ...poissonOverExact(Math.max(0.1, expCards), lines.cards) };
+  const shots = { line: lines.shots, expected: expShots, ...poissonOverExact(Math.max(0.1, expShots), lines.shots) };
+  const corners = { line: lines.corners, expected: expCorners, ...poissonOverExact(Math.max(0.1, expCorners), lines.corners) };
+  return { p1x2, goals, counts: { cards, shots, corners }, expected: { homeGoals: goals.lambdaH, awayGoals: goals.lambdaA, totalGoals: goals.expectedTotal, cards: expCards, shots: expShots, corners: expCorners } };
+}
+
+function makeHRow(group, code, option, probability, actualText, actualCode, pickCode) {
+  const n = Number(probability);
+  return {
+    group, code, option,
+    probability: Number.isFinite(n) ? Number(n.toFixed(1)) : null,
+    actual: actualText,
+    status: actualCode == null ? "unknown" : (code === actualCode ? "hit" : "miss"),
+    isTop: pickCode === code
+  };
+}
+
+function summarizeBacktest(rows, picks, actuals) {
+  const groups = Object.keys(picks);
+  let checked = 0, correct = 0;
+  for (const g of groups) {
+    if (actuals[g] == null) continue;
+    checked++;
+    if (picks[g] === actuals[g]) correct++;
+  }
+  const hitRows = rows.filter(r => r.status === "hit" && r.probability != null)
+    .sort((a, b) => b.probability - a.probability);
+  const missRows = rows.filter(r => r.status === "miss" && r.probability != null)
+    .sort((a, b) => b.probability - a.probability);
+  return {
+    checked, correct,
+    acc: checked ? Number((correct / checked * 100).toFixed(1)) : 0,
+    bestHit: hitRows[0] || null,
+    bestMiss: missRows[0] || null
+  };
+}
+
+function buildFootballRows(analysis, actual, stats) {
+  const hg = actual?.home, ag = actual?.away;
+  if (hg == null || ag == null) return { rows: [], picks: {}, actuals: {} };
+  const p = analysis.p1x2, g = analysis.goals, c = analysis.counts;
+  const actual1x2 = hg > ag ? "L" : hg < ag ? "V" : "E";
+  const actualBtts = (hg >= 1 && ag >= 1) ? "SI" : "NO";
+  const totalGoals = hg + ag;
+  const actualO15 = totalGoals > 1 ? "OVER" : "UNDER";
+  const actualO25 = totalGoals > 2 ? "OVER" : "UNDER";
+  const tot = stats?.totals || {};
+  const countActual = key => tot[key] == null ? null : (tot[key] > c[key].line ? "OVER" : "UNDER");
+  const actuals = {
+    "1X2": actual1x2, BTTS: actualBtts, O15: actualO15, O25: actualO25,
+    CARDS: countActual("cards"), SHOTS: countActual("shots"), CORNERS: countActual("corners")
+  };
+  const picks = {
+    "1X2": p.home >= p.draw && p.home >= p.away ? "L" : p.draw >= p.away ? "E" : "V",
+    BTTS: g.bttsYes >= 50 ? "SI" : "NO",
+    O15: g.over15 >= 50 ? "OVER" : "UNDER",
+    O25: g.over25 >= 50 ? "OVER" : "UNDER",
+    CARDS: c.cards.over >= 50 ? "OVER" : "UNDER",
+    SHOTS: c.shots.over >= 50 ? "OVER" : "UNDER",
+    CORNERS: c.corners.over >= 50 ? "OVER" : "UNDER"
+  };
+  const text = code => code === "L" ? "Ganó local" : code === "V" ? "Ganó visitante" : code === "E" ? "Empate"
+    : code === "SI" ? "Sí" : code === "NO" ? "No" : code === "OVER" ? "Más de la línea" : "Menos de la línea";
+  const unknown = "Sin dato real";
+  const rows = [
+    makeHRow("1X2", "L", "Gana " + (analysis.names?.home || "local"), p.home, text(actuals["1X2"]), actuals["1X2"], picks["1X2"]),
+    makeHRow("1X2", "E", "Empate", p.draw, text(actuals["1X2"]), actuals["1X2"], picks["1X2"]),
+    makeHRow("1X2", "V", "Gana " + (analysis.names?.away || "visitante"), p.away, text(actuals["1X2"]), actuals["1X2"], picks["1X2"]),
+    makeHRow("BTTS", "SI", "Ambos marcan: Sí", g.bttsYes, text(actuals.BTTS), actuals.BTTS, picks.BTTS),
+    makeHRow("BTTS", "NO", "Ambos marcan: No", g.bttsNo, text(actuals.BTTS), actuals.BTTS, picks.BTTS),
+    makeHRow("O15", "OVER", "Más de 1.5 goles", g.over15, actuals.O15 == null ? unknown : text(actuals.O15), actuals.O15, picks.O15),
+    makeHRow("O15", "UNDER", "Menos de 1.5 goles", g.under15, actuals.O15 == null ? unknown : text(actuals.O15), actuals.O15, picks.O15),
+    makeHRow("O25", "OVER", "Más de 2.5 goles", g.over25, actuals.O25 == null ? unknown : text(actuals.O25), actuals.O25, picks.O25),
+    makeHRow("O25", "UNDER", "Menos de 2.5 goles", g.under25, actuals.O25 == null ? unknown : text(actuals.O25), actuals.O25, picks.O25)
+  ];
+  for (const key of ["CARDS", "SHOTS", "CORNERS"]) {
+    const label = key === "CARDS" ? "Tarjetas totales" : key === "SHOTS" ? "Tiros totales" : "Córners totales";
+    const line = c[key.toLowerCase()].line;
+    const real = tot[key === "CARDS" ? "cards" : key.toLowerCase()];
+    const actualText = real == null ? unknown : (real > line ? "Más de " + line + " (" + real + " reales)" : "Menos de " + line + " (" + real + " reales)");
+    rows.push(makeHRow(key, "OVER", label + " > " + line, c[key.toLowerCase()].over, actualText, actuals[key], picks[key]));
+    rows.push(makeHRow(key, "UNDER", label + " < " + line, c[key.toLowerCase()].under, actualText, actuals[key], picks[key]));
+  }
+  return { rows, picks, actuals };
+}
+
+function normalOverProb(line, mean, sd) {
+  return { over: (1 - normalCdfB((line - mean) / sd)) * 100, under: normalCdfB((line - mean) / sd) * 100 };
+}
+
+function buildNbaRows(home, away, model, lines, actualScores, actualBoxes) {
+  const hg = actualScores?.home, ag = actualScores?.away;
+  if (hg == null || ag == null) return { rows: [], picks: {}, actuals: {}, expected: {} };
+  const b1 = actualBoxes?.[0], b2 = actualBoxes?.[1];
+  const sum = key => (b1?.[key] != null && b2?.[key] != null) ? b1[key] + b2[key] : null;
+  const totals = {
+    PTS: hg + ag,
+    three: sum("threePT"), stl: sum("steals"), reb: sum("rebounds"), ast: sum("assists")
+  };
+  const expected = {
+    PTS: model.total,
+    three: (home.threePT || 0) + (away.threePT || 0),
+    stl: (home.steals || 0) + (away.steals || 0),
+    reb: (home.rebounds || 0) + (away.rebounds || 0),
+    ast: (home.assists || 0) + (away.assists || 0)
+  };
+  const configs = {
+    PTS: { line: lines.pts, sd: 16, label: "Total puntos" },
+    three: { line: lines.three, sd: 4, label: "Total 3PT" },
+    stl: { line: lines.stl, sd: 3, label: "Total robos" },
+    reb: { line: lines.reb, sd: 6, label: "Total rebotes" },
+    ast: { line: lines.ast, sd: 5, label: "Total asistencias" }
+  };
+  const actualWinner = hg > ag ? "HOME" : "AWAY";
+  const picks = { WINNER: model.homeWin >= 50 ? "HOME" : "AWAY" };
+  const actuals = { WINNER: actualWinner };
+  for (const k of Object.keys(configs)) {
+    picks[k] = normalOverProb(configs[k].line, expected[k], configs[k].sd).over >= 50 ? "OVER" : "UNDER";
+    actuals[k] = totals[k] == null ? null : (totals[k] > configs[k].line ? "OVER" : "UNDER");
+  }
+  const rows = [
+    makeHRow("WINNER", "HOME", "Gana " + (home.name || "local"), model.homeWin, actualWinner === "HOME" ? "Ganó local" : "Ganó visitante", actualWinner, picks.WINNER),
+    makeHRow("WINNER", "AWAY", "Gana " + (away.name || "visitante"), model.awayWin, actualWinner === "HOME" ? "Ganó local" : "Ganó visitante", actualWinner, picks.WINNER)
+  ];
+  for (const k of Object.keys(configs)) {
+    const cfg = configs[k];
+    const prob = normalOverProb(cfg.line, expected[k], cfg.sd);
+    const real = totals[k];
+    const actualText = real == null ? "Sin dato real"
+      : (real > cfg.line ? "Más de " + cfg.line + " (" + real + " reales)" : "Menos de " + cfg.line + " (" + real + " reales)");
+    rows.push(makeHRow(k, "OVER", cfg.label + " > " + cfg.line, prob.over, actualText, actuals[k], picks[k]));
+    rows.push(makeHRow(k, "UNDER", cfg.label + " < " + cfg.line, prob.under, actualText, actuals[k], picks[k]));
+  }
+  return { rows, picks, actuals, expected, totals };
+}
+
+async function backtestNbaMatch(req, res) {
+  const { matchId } = req.query;
+  if (!matchId) return res.status(400).json({ error: "matchId requerido" });
+  const lines = {
+    pts: Number(req.query.linePts) || 220.5,
+    three: Number(req.query.line3) || 24.5,
+    stl: Number(req.query.lineStl) || 14.5,
+    reb: Number(req.query.lineReb) || 88.5,
+    ast: Number(req.query.lineAst) || 51.5
+  };
+  const events = await espnEvents(1, 0);
+  const g = events.find(e => String(e.id) === String(matchId));
+  if (!g) return res.status(404).json({ error: "Juego NBA no encontrado en el rango cargado" });
+  const prior = events.filter(e => e.completed && new Date(e.date) < new Date(g.date));
+  const lastFor = id => prior.filter(e => String(e.home?.id) === String(id) || String(e.away?.id) === String(id)).slice(-5);
+  const homeLast = lastFor(g.home.id), awayLast = lastFor(g.away.id);
+  const boxes = await Promise.all([
+    ...homeLast.map(e => espnBoxStats(e.id, g.home.id)),
+    ...awayLast.map(e => espnBoxStats(e.id, g.away.id))
+  ]);
+  const home = computeEspnTeamStats(g.home.id, homeLast, g.home.name, boxes);
+  const away = computeEspnTeamStats(g.away.id, awayLast, g.away.name, boxes);
+  const model = nbaModel(home, away);
+  const actualBoxes = await Promise.all([
+    espnBoxStats(g.id, g.home.id),
+    espnBoxStats(g.id, g.away.id)
+  ]);
+  const built = buildNbaRows(home, away, model, lines, { home: g.scoreHome, away: g.scoreAway }, actualBoxes);
+  return res.json({
+    sport: "nba",
+    match: { id: g.id, utcDate: g.date, status: "FINISHED", competition: { name: "NBA", code: "NBA" }, homeTeam: g.home, awayTeam: g.away },
+    home, away,
+    analysis: { model, expected: built.expected, lines, picks: built.picks },
+    actual: { home: g.scoreHome, away: g.scoreAway, totals: built.totals },
+    actualStats: { source: "ESPN", home: actualBoxes[0], away: actualBoxes[1] },
+    rows: built.rows,
+    picks: built.picks,
+    summary: summarizeBacktest(built.rows, built.picks, built.actuals),
+    note: "Reconstruido solo con juegos anteriores al partido. Estadísticas reales tomadas de ESPN."
+  });
+}
+
+app.get("/api/backtest/match", async (req, res) => {
+  try {
+    const sport = req.query.sport || "football";
+    if (sport === "nba") return await backtestNbaMatch(req, res);
+
+    const { matchId, competition } = req.query;
+    if (!matchId) return res.status(400).json({ error: "matchId requerido" });
+    let matchInfo, home, away, compCode, actual;
+
+    if (competition === "LIGAPRO") {
+      if (!ensureAF(res)) return;
+      const fx = await af(`/fixtures?id=${encodeURIComponent(matchId)}`);
+      const f = fx.response?.[0];
+      if (!f) return res.status(404).json({ error: "Partido LigaPro no encontrado" });
+      const matchDate = new Date(f.fixture?.date);
+      const hid = f.teams?.home?.id, aid = f.teams?.away?.id;
+      if (!hid || !aid) return res.status(404).json({ error: "Equipos no resueltos" });
+      const fromDate = new Date(matchDate); fromDate.setDate(fromDate.getDate() - 120);
+      const range = `from=${toDateStr(fromDate)}&to=${toDateStr(matchDate)}`;
+      const [hf, afx] = await Promise.all([
+        af(`/fixtures?team=${hid}&league=${AF_LIGAPRO_ID}&season=${AF_LIGAPRO_SEASON}&${range}`),
+        af(`/fixtures?team=${aid}&league=${AF_LIGAPRO_ID}&season=${AF_LIGAPRO_SEASON}&${range}`)
+      ]);
+      const before = list => (list || []).filter(x => new Date(x.fixture?.date) < matchDate)
+        .sort((a, b) => new Date(a.fixture?.date) - new Date(b.fixture?.date));
+      home = computeTeamStatsAF(hid, before(hf.response), f.teams?.home?.name || "Local");
+      away = computeTeamStatsAF(aid, before(afx.response), f.teams?.away?.name || "Visitante");
+      compCode = "LIGAPRO";
+      matchInfo = { id: f.fixture?.id, utcDate: f.fixture?.date, status: "FINISHED", competition: { name: "LigaPro Serie A", code: "LIGAPRO" }, homeTeam: { id: hid, name: f.teams?.home?.name }, awayTeam: { id: aid, name: f.teams?.away?.name } };
+      actual = { home: f.goals?.home, away: f.goals?.away };
+    } else {
+      if (!ensureFD(res)) return;
+      const raw = await fd(`/matches/${encodeURIComponent(matchId)}`);
+      const m = raw.match || raw;
+      const matchDate = new Date(m.utcDate);
+      const comp = m.competition?.code || m.competition?.id;
+      const hid = m.homeTeam?.id, aid = m.awayTeam?.id;
+      if (!comp || !hid || !aid) return res.status(404).json({ error: "No se pudo resolver el partido" });
+      const fromDate = new Date(matchDate); fromDate.setDate(fromDate.getDate() - 365);
+      const dateRange = `dateFrom=${toDateStr(fromDate)}&dateTo=${toDateStr(matchDate)}`;
+      const [hd, ad] = await Promise.all([
+        fd(`/teams/${hid}/matches?competitions=${encodeURIComponent(comp)}&status=FINISHED&${dateRange}&limit=50`),
+        fd(`/teams/${aid}/matches?competitions=${encodeURIComponent(comp)}&status=FINISHED&${dateRange}&limit=50`)
+      ]);
+      const before = list => (list || []).filter(x => new Date(x.utcDate) < matchDate)
+        .sort((a, b) => new Date(a.utcDate) - new Date(b.utcDate));
+      home = computeTeamStatsFD(hid, before(hd.matches), m.homeTeam?.name || "Local");
+      away = computeTeamStatsFD(aid, before(ad.matches), m.awayTeam?.name || "Visitante");
+      compCode = m.competition?.code;
+      matchInfo = { id: m.id, utcDate: m.utcDate, status: m.status, competition: m.competition, homeTeam: m.homeTeam, awayTeam: m.awayTeam, venue: m.venue };
+      actual = { home: m.score?.fullTime?.home, away: m.score?.fullTime?.away };
+    }
+
+    if (actual.home == null || actual.away == null) return res.status(400).json({ error: "El partido todavía no tiene marcador final" });
+    const stats = await espnActualFootballStats(matchInfo);
+    const analysis = buildFootballAnalysis(home, away, getDefaults(compCode), { cards: 3.5, shots: 24.5, corners: 9.5 });
+    analysis.names = { home: matchInfo.homeTeam?.name, away: matchInfo.awayTeam?.name };
+    const built = buildFootballRows(analysis, actual, stats);
+    res.json({
+      sport: "football",
+      match: matchInfo,
+      home, away,
+      analysis,
+      actual,
+      actualStats: stats,
+      rows: built.rows,
+      picks: built.picks,
+      summary: summarizeBacktest(built.rows, built.picks, built.actuals),
+      note: "Reconstruido solo con partidos anteriores. Tiros, córners y tarjetas reales se toman de ESPN cuando están disponibles."
+    });
+  } catch (e) { res.status(e.status || 500).json({ error: e.message, details: e.details }); }
+});
+
 function hitPct(hits, total) { return total ? Number((hits / total * 100).toFixed(1)) : 0; }
 
 app.get("/api/backtest/football", async (req, res) => {
   try {
-    if (!ensureFD(res)) return;
     const { competition = "PL", days = "60" } = req.query;
+    if (competition === "LIGAPRO") {
+      return res.json({
+        competition, from: "", to: "",
+        summary: { total: 0, hit1X2: 0, acc1X2: 0, hitBTTS: 0, accBTTS: 0, hitOU25: 0, accOU25: 0 },
+        rows: [],
+        note: "LigaPro se analiza desde la selección de partidos pasados (temporada 2024)."
+      });
+    }
+    if (!ensureFD(res)) return;
     const n = clampB(parseInt(days, 10) || 60, 7, 120);
     const to = new Date();
     const from = new Date(to); from.setDate(from.getDate() - n);
