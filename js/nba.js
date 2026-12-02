@@ -207,10 +207,11 @@
     var mb=document.getElementById("nba-markets-body"); mb.innerHTML="";
     function row(m,r,pr,title){ var tr=document.createElement("tr"); if(title) tr.title=title; tr.innerHTML="<td>"+m+"</td><td>"+r+"</td><td><strong>"+pr+"</strong></td>"; mb.appendChild(tr); }
     (projection.markets || []).forEach(function(m){
-      var prob = fmt(m.probability,1)+"%";
+      var prob = (m.modelProbability != null ? "mezcla " : "") + fmt(m.probability,1)+"%";
+      if (m.modelProbability != null) prob += " · modelo "+fmt(m.modelProbability,1)+"%";
       if (m.odds != null) prob += " · cuota "+fmt(m.odds,2);
       if (m.fairProbability != null) prob += " · justa "+fmt(m.fairProbability,1)+"%";
-      if (m.ev != null) prob += " · EV "+(m.ev>0?"+":"")+fmt(m.ev,1)+"%";
+      if (m.ev != null) prob += " · EV modelo "+(m.ev>0?"+":"")+fmt(m.ev,1)+"%";
       row(m.group, m.option, prob);
     });
     if (!(projection.markets || []).length) {

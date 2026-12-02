@@ -85,7 +85,7 @@
         </div>
         <div class="lines-config">
           <h3>Cuotas (opcional) · probabilidad justa y valor esperado</h3>
-          <p class="hint">Si pegas cuotas reales, el motor elimina el margen de la casa, calcula el EV de cada selección y mezcla el 1X2 con la probabilidad justa del mercado para reducir el sesgo del modelo.</p>
+          <p class="hint">Si pegas cuotas reales, el motor elimina el margen de la casa y calcula la probabilidad justa normalizando solo las cuotas del mismo mercado (1X2, BTTS u Over/Under). El EV usa siempre la probabilidad propia del modelo; la mezcla 1X2 con el mercado se muestra como probabilidad final, nunca para el EV.</p>
           <div class="grid-3">
             <label>Cuota local<input type="number" id="oddHome" min="1" step="0.01" placeholder="Ej: 1.65"></label>
             <label>Cuota empate<input type="number" id="oddDraw" min="1" step="0.01" placeholder="Ej: 4.20"></label>
@@ -169,6 +169,7 @@
         </div>
         <div class="lines-config">
           <h3>Cuotas (opcional) · probabilidad justa y valor esperado</h3>
+          <p class="hint">La probabilidad justa normaliza solo las cuotas del mismo mercado (ganador o total). El EV usa siempre la probabilidad propia del modelo.</p>
           <div class="grid-3">
             <label>Cuota local<input type="number" id="nba-oddHome" min="1" step="0.01" placeholder="Ej: 1.85"></label>
             <label>Cuota visitante<input type="number" id="nba-oddAway" min="1" step="0.01" placeholder="Ej: 2.05"></label>

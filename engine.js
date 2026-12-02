@@ -126,6 +126,9 @@ export function impliedProbability(odds) {
 /**
  * Elimina el margen de la casa (método multiplicativo).
  * Recibe cuotas y devuelve probabilidades justas + margen.
+ * Debe llamarse con las cuotas de un único mercado (1X2, BTTS, Over/Under,
+ * ganador NBA, total NBA...). Nunca se deben mezclar cuotas de mercados
+ * distintos: cada mercado se normaliza por separado.
  */
 export function removeVig(oddsList) {
   const implied = (oddsList || []).map(o => impliedProbability(o));
@@ -391,15 +394,27 @@ function addMarket(list, item) {
   const probability = Number(item.probability);
   if (!Number.isFinite(probability)) return;
   const p = clamp(probability, 0, 1);
+  // El EV siempre se calcula con la probabilidad propia del modelo. La
+  // probabilidad mostrada puede estar mezclada con el mercado, pero usar esa
+  // mezcla para el EV sería circular: el EV mide la ventaja del modelo frente
+  // a la cuota, no frente a sí mismo.
+  const modelProbability = Number(item.modelProbability);
+  const hasModelProbability = Number.isFinite(modelProbability);
+  const evProbability = hasModelProbability ? clamp(modelProbability, 0, 1) : p;
+  const { modelProbability: _rawModelProbability, ...base } = item;
   const odds = Number(item.odds);
   const hasOdds = Number.isFinite(odds) && odds > 1;
+  // Solo se expone la probabilidad propia cuando difiere de la mostrada
+  // (por ejemplo, 1X2 mezclado con mercado). Así el EV se puede auditar.
+  const showModelProbability = hasOdds && hasModelProbability && Math.abs(evProbability - p) > 0.000001;
   list.push({
-    ...item,
+    ...base,
     probability: round(p * 100, 1),
+    ...(showModelProbability ? { modelProbability: round(evProbability * 100, 1) } : {}),
     odds: hasOdds ? round(odds, 2) : null,
     impliedProbability: hasOdds ? round(impliedProbability(odds) * 100, 1) : null,
     fairProbability: item.fairProbability != null ? round(Number(item.fairProbability) * 100, 1) : null,
-    ev: hasOdds ? round(expectedValue(p, odds) * 100, 1) : null
+    ev: hasOdds ? round(expectedValue(evProbability, odds) * 100, 1) : null
   });
 }
 
@@ -565,18 +580,18 @@ export function footballProjection(input = {}) {
     : model1x2;
 
   const markets = [];
-  addMarket(markets, { group: "1X2", option: "Gana " + (home.name || "local"), probability: p1x2.home, odds: odds.home, fairProbability: odds1x2.fair?.[0] });
-  addMarket(markets, { group: "1X2", option: "Empate", probability: p1x2.draw, odds: odds.draw, fairProbability: odds1x2.fair?.[1] });
-  addMarket(markets, { group: "1X2", option: "Gana " + (away.name || "visitante"), probability: p1x2.away, odds: odds.away, fairProbability: odds1x2.fair?.[2] });
-  addMarket(markets, { group: "Doble oportunidad", option: "1X", probability: p1x2.home + p1x2.draw });
-  addMarket(markets, { group: "Doble oportunidad", option: "12", probability: p1x2.home + p1x2.away });
-  addMarket(markets, { group: "Doble oportunidad", option: "X2", probability: p1x2.draw + p1x2.away });
-  addMarket(markets, { group: "BTTS", option: "Ambos marcan: Sí", probability: bttsYes, odds: odds.bttsYes, fairProbability: bttsOdds.fair?.[0] });
-  addMarket(markets, { group: "BTTS", option: "Ambos marcan: No", probability: 1 - bttsYes, odds: odds.bttsNo, fairProbability: bttsOdds.fair?.[1] });
+  addMarket(markets, { group: "1X2", option: "Gana " + (home.name || "local"), probability: p1x2.home, modelProbability: model1x2.home, odds: odds.home, fairProbability: odds1x2.fair?.[0] });
+  addMarket(markets, { group: "1X2", option: "Empate", probability: p1x2.draw, modelProbability: model1x2.draw, odds: odds.draw, fairProbability: odds1x2.fair?.[1] });
+  addMarket(markets, { group: "1X2", option: "Gana " + (away.name || "visitante"), probability: p1x2.away, modelProbability: model1x2.away, odds: odds.away, fairProbability: odds1x2.fair?.[2] });
+  addMarket(markets, { group: "Doble oportunidad", option: "1X", probability: p1x2.home + p1x2.draw, modelProbability: model1x2.home + model1x2.draw });
+  addMarket(markets, { group: "Doble oportunidad", option: "12", probability: p1x2.home + p1x2.away, modelProbability: model1x2.home + model1x2.away });
+  addMarket(markets, { group: "Doble oportunidad", option: "X2", probability: p1x2.draw + p1x2.away, modelProbability: model1x2.draw + model1x2.away });
+  addMarket(markets, { group: "BTTS", option: "Ambos marcan: Sí", probability: bttsYes, modelProbability: bttsYes, odds: odds.bttsYes, fairProbability: bttsOdds.fair?.[0] });
+  addMarket(markets, { group: "BTTS", option: "Ambos marcan: No", probability: 1 - bttsYes, modelProbability: 1 - bttsYes, odds: odds.bttsNo, fairProbability: bttsOdds.fair?.[1] });
   addMarket(markets, { group: "Goles", option: "Más de 1.5", probability: dc.over15 });
   addMarket(markets, { group: "Goles", option: "Menos de 1.5", probability: dc.under15 });
-  addMarket(markets, { group: "Goles", option: "Más de 2.5", probability: over25, odds: odds.over25, fairProbability: ou25Odds.fair?.[0] });
-  addMarket(markets, { group: "Goles", option: "Menos de 2.5", probability: 1 - over25, odds: odds.under25, fairProbability: ou25Odds.fair?.[1] });
+  addMarket(markets, { group: "Goles", option: "Más de 2.5", probability: over25, modelProbability: over25, odds: odds.over25, fairProbability: ou25Odds.fair?.[0] });
+  addMarket(markets, { group: "Goles", option: "Menos de 2.5", probability: 1 - over25, modelProbability: 1 - over25, odds: odds.under25, fairProbability: ou25Odds.fair?.[1] });
   addMarket(markets, { group: "Goles", option: "Más de 3.5", probability: dc.over35 });
   addMarket(markets, { group: "Goles", option: "Menos de 3.5", probability: dc.under35 });
 
@@ -746,8 +761,8 @@ export function nbaProjection(input = {}) {
 
   const markets = [];
   const mlOdds = removeVig([odds.home, odds.away]);
-  addMarket(markets, { group: "Ganador", option: "Gana " + (home.name || "local"), probability: pHome, odds: odds.home, fairProbability: mlOdds.fair?.[0] });
-  addMarket(markets, { group: "Ganador", option: "Gana " + (away.name || "visitante"), probability: 1 - pHome, odds: odds.away, fairProbability: mlOdds.fair?.[1] });
+  addMarket(markets, { group: "Ganador", option: "Gana " + (home.name || "local"), probability: pHome, modelProbability: pHome, odds: odds.home, fairProbability: mlOdds.fair?.[0] });
+  addMarket(markets, { group: "Ganador", option: "Gana " + (away.name || "visitante"), probability: 1 - pHome, modelProbability: 1 - pHome, odds: odds.away, fairProbability: mlOdds.fair?.[1] });
 
   const spreadLine = Number(lines.spread);
   if (Number.isFinite(spreadLine)) {
@@ -761,8 +776,8 @@ export function nbaProjection(input = {}) {
   if (Number.isFinite(totalLine)) {
     const over = clamp(1 - normalCdf(totalLine, total, sdTotal), 0.01, 0.99);
     const ouOdds = removeVig([odds.over, odds.under]);
-    addMarket(markets, { group: "Total puntos", option: "Más de " + totalLine, probability: over, odds: odds.over, fairProbability: ouOdds.fair?.[0] });
-    addMarket(markets, { group: "Total puntos", option: "Menos de " + totalLine, probability: 1 - over, odds: odds.under, fairProbability: ouOdds.fair?.[1] });
+    addMarket(markets, { group: "Total puntos", option: "Más de " + totalLine, probability: over, modelProbability: over, odds: odds.over, fairProbability: ouOdds.fair?.[0] });
+    addMarket(markets, { group: "Total puntos", option: "Menos de " + totalLine, probability: 1 - over, modelProbability: 1 - over, odds: odds.under, fairProbability: ouOdds.fair?.[1] });
   }
 
   const teamTotals = [
