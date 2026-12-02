@@ -139,8 +139,11 @@
 
     var selected = el("bt-selected");
     selected.hidden = false;
+    var marketNote = data.analysis?.market?.blended
+      ? " · 1X2 mezclado con cuotas justas" + (data.analysis.market.bookmaker ? " (" + data.analysis.market.bookmaker + ")" : "")
+      : "";
     selected.innerHTML = "<strong>Partido:</strong> " + (m.homeTeam?.name || "Local") + " vs " + (m.awayTeam?.name || "Visitante") +
-      "<br><span class='hint'>" + ds + " · " + (m.competition?.name || "") + " · Marcador: " + score + "</span>" +
+      "<br><span class='hint'>" + ds + " · " + (m.competition?.name || "") + " · Marcador: " + score + marketNote + "</span>" +
       (data.note ? "<br><span class='hint'>" + data.note + "</span>" : "");
 
     var box = el("bt-summary"); box.innerHTML = "";

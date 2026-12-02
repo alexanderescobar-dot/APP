@@ -85,7 +85,7 @@
         </div>
         <div class="lines-config">
           <h3>Cuotas (opcional) · probabilidad justa y valor esperado</h3>
-          <p class="hint">Si pegas cuotas reales, el motor elimina el margen de la casa y calcula el EV de cada selección.</p>
+          <p class="hint">Si pegas cuotas reales, el motor elimina el margen de la casa, calcula el EV de cada selección y mezcla el 1X2 con la probabilidad justa del mercado para reducir el sesgo del modelo.</p>
           <div class="grid-3">
             <label>Cuota local<input type="number" id="oddHome" min="1" step="0.01" placeholder="Ej: 1.65"></label>
             <label>Cuota empate<input type="number" id="oddDraw" min="1" step="0.01" placeholder="Ej: 4.20"></label>
@@ -202,7 +202,7 @@
     <div id="module-backtest" class="module" hidden>
     <section class="card">
       <h2>Partidos pasados · verificación de aciertos</h2>
-      <p class="hint">Elige un partido ya jugado. La app reconstruye el análisis usando solo datos anteriores a ese partido y compara cada línea con lo que realmente pasó.</p>
+      <p class="hint">Elige un partido ya jugado. La app reconstruye el análisis usando solo datos y cuotas disponibles antes de ese partido, y compara cada línea con lo que realmente pasó.</p>
       <div class="grid-2">
         <label>Deporte
           <select id="bt-sport">

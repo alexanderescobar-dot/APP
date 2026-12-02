@@ -179,12 +179,16 @@ function buildSummary(a, b, analysis, matchInfo) {  var p = analysis.p1x2, g = a
   var balance = diff < 8 ? "un partido equilibrado" : "una ventaja estimada para " + favorite;
   var matchLine = matchInfo ? (matchInfo.homeTeam.name + " (Local) vs " + matchInfo.awayTeam.name + " (Visitante). ") : "";
   var model = analysis.model?.name ? "Modelo: " + analysis.model.name + ". " : "";
+  var marketNote = analysis.market?.blended
+    ? " El 1X2 mezcla " + Math.round((analysis.market.weight || 0.5) * 100) + "% del modelo con la probabilidad justa del mercado" +
+      (analysis.market.bookmaker ? " (" + analysis.market.bookmaker + ")" : "") + "."
+    : "";
   var warn = (analysis.warnings || []).length ? " Avisos: " + analysis.warnings.join(" ") : "";
   return matchLine + model + "El motor estima " + balance + ". " +
     "Goles esperados: " + fmt(g.lambdaH,2) + " - " + fmt(g.lambdaA,2) + " (total " + fmt(g.expectedTotal,2) + "). " +
     "BTTS Sí " + fmt(g.bttsYes,1) + "%, Over 2.5 " + fmt(g.over25,1) + "%. " +
     "Totales estimados: tarjetas " + fmt(e.cards,1) + ", tiros " + fmt(e.shots,1) + ", córners " + fmt(e.corners,1) + ". " +
-    warn + " Estimación estadística, no garantía.";
+    marketNote + warn + " Estimación estadística, no garantía.";
 }
 
 function renderAnalysis(a, b, analysis, matchInfo) {

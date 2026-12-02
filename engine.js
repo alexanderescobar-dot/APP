@@ -530,7 +530,7 @@ export function footballProjection(input = {}) {
     draw: lgDraw,
     away: Number(league.awayWinRate) > 0 ? Number(league.awayWinRate) : 0.29
   });
-  const p1x2 = normalizeProbs({
+  const model1x2 = normalizeProbs({
     home: raw1x2.home * (1 - calibration) + base1x2.home * calibration,
     draw: raw1x2.draw * (1 - calibration) + base1x2.draw * calibration,
     away: raw1x2.away * (1 - calibration) + base1x2.away * calibration
@@ -546,6 +546,23 @@ export function footballProjection(input = {}) {
   const odds1x2 = removeVig([odds.home, odds.draw, odds.away]);
   const bttsOdds = removeVig([odds.bttsYes, odds.bttsNo]);
   const ou25Odds = removeVig([odds.over25, odds.under25]);
+
+  // Mezcla opcional con el mercado. Las cuotas justas (sin margen) son un
+  // prior muy informativo; combinarlas al 50% reduce el sesgo del modelo sin
+  // sustituirlo. Si no hay cuotas 1X2 el peso efectivo es 0.
+  const has1x2 = Array.isArray(odds1x2.fair) && odds1x2.fair.length === 3;
+  const marketBlend = clamp(Number(options.marketBlend ?? (has1x2 ? 0.5 : 0)), 0, 1);
+  const effectiveBlend = has1x2 ? marketBlend : 0;
+  const market1x2 = has1x2
+    ? { home: odds1x2.fair[0], draw: odds1x2.fair[1], away: odds1x2.fair[2] }
+    : null;
+  const p1x2 = market1x2 && effectiveBlend > 0
+    ? normalizeProbs({
+        home: model1x2.home * (1 - effectiveBlend) + market1x2.home * effectiveBlend,
+        draw: model1x2.draw * (1 - effectiveBlend) + market1x2.draw * effectiveBlend,
+        away: model1x2.away * (1 - effectiveBlend) + market1x2.away * effectiveBlend
+      })
+    : model1x2;
 
   const markets = [];
   addMarket(markets, { group: "1X2", option: "Gana " + (home.name || "local"), probability: p1x2.home, odds: odds.home, fairProbability: odds1x2.fair?.[0] });
@@ -611,6 +628,8 @@ export function footballProjection(input = {}) {
       calibration,
       bttsCalibration,
       ouCalibration,
+      marketBlend: effectiveBlend,
+      marketBlended: Boolean(market1x2 && effectiveBlend > 0),
       windowWeights: options.weights || DEFAULT_WINDOW_WEIGHTS
     },
     expected: {
@@ -630,6 +649,11 @@ export function footballProjection(input = {}) {
       over15: dc.over15, under15: dc.under15,
       over25, under25: 1 - over25,
       over35: dc.over35, under35: dc.under35
+    },
+    modelProbabilities: {
+      home: model1x2.home,
+      draw: model1x2.draw,
+      away: model1x2.away
     },
     counts,
     elo: {

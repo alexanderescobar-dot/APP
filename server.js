@@ -17,6 +17,7 @@ import {
   confidenceLabel,
   round
 } from "./engine.js";
+import { footballOddsFor } from "./odds.js";
 
 dotenv.config();
 
@@ -445,11 +446,17 @@ function buildFootballAnalysis(a, b, defaults, lines, context = {}) {
       shrinkStrength: context.shrinkStrength,
       calibration: context.calibration,
       bttsCalibration: context.bttsCalibration,
-      ouCalibration: context.ouCalibration
+      ouCalibration: context.ouCalibration,
+      marketBlend: context.marketBlend
     }
   });
   const p = projection.probabilities;
   const p1x2 = { home: p.home * 100, draw: p.draw * 100, away: p.away * 100 };
+  const modelP1x2 = {
+    home: projection.modelProbabilities.home * 100,
+    draw: projection.modelProbabilities.draw * 100,
+    away: projection.modelProbabilities.away * 100
+  };
   const goals = {
     lambdaH: projection.expected.homeGoals,
     lambdaA: projection.expected.awayGoals,
@@ -477,6 +484,13 @@ function buildFootballAnalysis(a, b, defaults, lines, context = {}) {
   }
   return {
     p1x2,
+    modelP1x2,
+    market: {
+      blended: projection.model.marketBlended,
+      weight: projection.model.marketBlend,
+      source: context.oddsSource || null,
+      bookmaker: context.bookmaker || null
+    },
     goals,
     counts,
     expected: {
@@ -582,10 +596,26 @@ app.get("/api/match-analysis", async (req, res) => {
     away.elo = ratings.get(String(awayId)) || 1500;
     const league = leagueBaseline(games);
     const defaults = getDefaults(m.competition?.code);
-    const analysis = buildFootballAnalysis(home, away, defaults, lines, { league });
+    let marketOdds = null;
+    try {
+      marketOdds = await footballOddsFor({
+        competition: m.competition?.code,
+        date: m.utcDate,
+        homeName,
+        awayName
+      });
+    } catch (_) { /* sin cuotas para ese partido */ }
+    const analysis = buildFootballAnalysis(home, away, defaults, lines, {
+      league,
+      odds: marketOdds || {},
+      oddsSource: marketOdds?.source,
+      bookmaker: marketOdds?.bookmaker,
+      marketBlend: marketOdds ? 0.5 : 0
+    });
     res.json({
       match: { id: m.id, utcDate: m.utcDate, status: m.status, venue: m.venue, competition: m.competition, homeTeam: m.homeTeam, awayTeam: m.awayTeam },
       home, away, league, lines,
+      odds: marketOdds,
       analysis,
       projection: analysis.projection,
       estimated: { source: "estimated", competitionCode: m.competition?.code || "DEFAULT", note: "Valores estimados por promedio de competición. Editables manualmente.", home: { ...defaults }, away: { ...defaults } }
@@ -632,7 +662,8 @@ app.post("/api/calc/football", (req, res) => {
     const analysis = buildFootballAnalysis(home, away, defaults, lines, {
       league: body.league,
       odds: body.odds || {},
-      eloWeight: body.options?.eloWeight
+      eloWeight: body.options?.eloWeight,
+      marketBlend: body.options?.marketBlend
     });
     res.json({ analysis, projection: analysis.projection });
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -1427,7 +1458,24 @@ app.get("/api/backtest/match", async (req, res) => {
 
     if (actual.home == null || actual.away == null) return res.status(400).json({ error: "El partido todavía no tiene marcador final" });
     const stats = await espnActualFootballStats(matchInfo);
-    const analysis = buildFootballAnalysis(home, away, getDefaults(compCode), lines, { league });
+    let marketOdds = null;
+    if (compCode !== "LIGAPRO") {
+      try {
+        marketOdds = await footballOddsFor({
+          competition: compCode,
+          date: matchInfo.utcDate,
+          homeName: matchInfo.homeTeam?.name || "Local",
+          awayName: matchInfo.awayTeam?.name || "Visitante"
+        });
+      } catch (_) { /* sin cuotas para ese partido */ }
+    }
+    const analysis = buildFootballAnalysis(home, away, getDefaults(compCode), lines, {
+      league,
+      odds: marketOdds || {},
+      oddsSource: marketOdds?.source,
+      bookmaker: marketOdds?.bookmaker,
+      marketBlend: marketOdds ? 0.5 : 0
+    });
     analysis.names = { home: matchInfo.homeTeam?.name, away: matchInfo.awayTeam?.name };
     const built = buildFootballRows(analysis, actual, stats);
     const summary = summarizeBacktest(built.rows, built.picks, built.actuals);
@@ -1437,6 +1485,7 @@ app.get("/api/backtest/match", async (req, res) => {
       sport: "football",
       match: matchInfo,
       home, away, league, lines,
+      odds: marketOdds,
       analysis,
       actual,
       actualStats: stats,
@@ -1444,7 +1493,7 @@ app.get("/api/backtest/match", async (req, res) => {
       picks: built.picks,
       metrics: summary.metrics,
       summary,
-      note: "Reconstruido solo con partidos anteriores usando el motor central (ventanas temporada/10/5, local/visitante, Elo, Dixon-Coles y cuotas cuando existen)."
+      note: "Reconstruido solo con partidos anteriores y cuotas pre-partido cuando existen, usando el motor central (ventanas temporada/10/5, local/visitante, Elo y Dixon-Coles). El 1X2 mezcla 50% con la probabilidad justa del mercado."
     });
   } catch (e) { res.status(e.status || 500).json({ error: e.message, details: e.details }); }
 });
@@ -1467,7 +1516,8 @@ function footballTuneFromQuery(q) {
     shrinkStrength: queryNumber(q, "shrink"),
     calibration: queryNumber(q, "cal"),
     bttsCalibration: queryNumber(q, "bttsCal"),
-    ouCalibration: queryNumber(q, "ouCal")
+    ouCalibration: queryNumber(q, "ouCal"),
+    marketBlend: queryNumber(q, "marketBlend")
   };
 }
 
@@ -1545,10 +1595,28 @@ app.get("/api/backtest/football", async (req, res) => {
       const ratings = eloFromGames(prior);
       hs.elo = ratings.get(String(hid)) || 1500;
       as.elo = ratings.get(String(aid)) || 1500;
-      const analysis = buildFootballAnalysis(hs, as, getDefaults(competition), { cards: 3.5, shots: 24.5, corners: 9.5 }, { league, ...tune });
+      let marketOdds = null;
+      try {
+        marketOdds = await footballOddsFor({
+          competition,
+          date: m.utcDate,
+          homeName: m.homeTeam?.name || "Local",
+          awayName: m.awayTeam?.name || "Visitante"
+        });
+      } catch (_) { /* sin cuotas para ese partido */ }
+      const analysis = buildFootballAnalysis(hs, as, getDefaults(competition), { cards: 3.5, shots: 24.5, corners: 9.5 }, {
+        league,
+        ...tune,
+        odds: marketOdds || {},
+        oddsSource: marketOdds?.source,
+        bookmaker: marketOdds?.bookmaker,
+        marketBlend: tune.marketBlend ?? (marketOdds ? 0.5 : 0)
+      });
       const p = analysis.p1x2;
+      const pm = analysis.modelP1x2;
       const g = analysis.goals;
       const pick = p.home >= p.draw && p.home >= p.away ? "L" : p.draw >= p.away ? "E" : "V";
+      const pickModel = pm.home >= pm.draw && pm.home >= pm.away ? "L" : pm.draw >= pm.away ? "E" : "V";
       const hg = m.score.fullTime.home, ag = m.score.fullTime.away;
       const actual = hg > ag ? "L" : hg < ag ? "V" : "E";
       const bttsPred = g.bttsYes >= 50 ? "SI" : "NO";
@@ -1561,7 +1629,10 @@ app.get("/api/backtest/football", async (req, res) => {
         match: `${m.homeTeam?.name || "Local"} vs ${m.awayTeam?.name || "Visitante"}`,
         score: `${hg}-${ag}`,
         pick, actual, hit1X2: pick === actual,
+        pickModel, hit1X2Model: pickModel === actual,
+        usedMarket: Boolean(marketOdds),
         probs: { L: Number(p.home.toFixed(1)), E: Number(p.draw.toFixed(1)), V: Number(p.away.toFixed(1)) },
+        modelProbs: { L: Number(pm.home.toFixed(1)), E: Number(pm.draw.toFixed(1)), V: Number(pm.away.toFixed(1)) },
         lambdaH: Number(g.lambdaH.toFixed(2)),
         lambdaA: Number(g.lambdaA.toFixed(2)),
         bttsPred, bttsActual, hitBTTS: bttsPred === bttsActual, bttsProb: Number(g.bttsYes.toFixed(1)),
@@ -1570,22 +1641,39 @@ app.get("/api/backtest/football", async (req, res) => {
           match: `${m.homeTeam?.name || "Local"} vs ${m.awayTeam?.name || "Visitante"}`,
           date: m.utcDate,
           probs: { home: p.home, draw: p.draw, away: p.away, bttsYes: g.bttsYes, over25: g.over25 },
+          modelProbs: { home: pm.home, draw: pm.draw, away: pm.away },
+          marketOdds,
           home: hs, away: as, league,
           actual: { home: hg, away: ag }
         } : undefined
       });
     }
+    const withOdds = rows.filter(r => r.usedMarket);
     const s = {
       total: rows.length,
+      withOdds: withOdds.length,
       hit1X2: rows.filter(r => r.hit1X2).length,
       acc1X2: hitPct(rows.filter(r => r.hit1X2).length, rows.length),
+      hit1X2Model: rows.filter(r => r.hit1X2Model).length,
+      acc1X2Model: hitPct(rows.filter(r => r.hit1X2Model).length, rows.length),
+      acc1X2WithOdds: hitPct(withOdds.filter(r => r.hit1X2).length, withOdds.length),
+      acc1X2ModelWithOdds: hitPct(withOdds.filter(r => r.hit1X2Model).length, withOdds.length),
       hitBTTS: rows.filter(r => r.hitBTTS).length,
       accBTTS: hitPct(rows.filter(r => r.hitBTTS).length, rows.length),
       hitOU25: rows.filter(r => r.hitOU25).length,
       accOU25: hitPct(rows.filter(r => r.hitOU25).length, rows.length)
     };
     s.metrics = aggregateEvaluations(evaluations);
-    res.json({ competition, from: toDateStr(from), to: toDateStr(to), summary: s, rows: debug ? rows : rows.slice(-60).reverse() });
+    res.json({
+      competition,
+      from: toDateStr(from),
+      to: toDateStr(to),
+      summary: s,
+      note: withOdds.length
+        ? `1X2 mezcla el modelo con cuotas justas de ${withOdds.length} partidos. La columna "modelo" es la estimación sin mercado.`
+        : "No se encontraron cuotas de mercado para este rango; el 1X2 es solo del modelo.",
+      rows: debug ? rows : rows.slice(-60).reverse()
+    });
   } catch (e) { res.status(e.status || 500).json({ error: e.message, details: e.details }); }
 });
 
