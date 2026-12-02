@@ -1101,6 +1101,82 @@ app.get("/api/nba/game-analysis", async (req, res) => {
   } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
+/**
+ * Ejecuta una función asíncrona sobre una lista con un límite de concurrencia.
+ * Sirve para proyectar varios juegos sin saturar la API pública de ESPN.
+ */
+async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  async function worker() {
+    while (true) {
+      const i = next++;
+      if (i >= items.length) return;
+      out[i] = await fn(items[i], i);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return out;
+}
+
+app.get("/api/nba/upcoming-players", async (req, res) => {
+  try {
+    const limit = clampB(parseInt(req.query.games, 10) || 6, 1, 10);
+    const cached = getCache(`nba:upcoming-players:${limit}`);
+    if (cached) return res.json(cached);
+    // Se mira un mes atrás para que cada equipo tenga historial suficiente
+    // (los últimos 10 partidos) antes de proyectar el juego futuro.
+    const events = await espnEvents(1, 1);
+    const completed = events
+      .filter(e => e.completed && e.scoreHome != null && e.scoreAway != null)
+      .sort((a, b) => new Date(a.date) - new Date(b.date));
+    const upcoming = events.filter(e => e.state === "pre").slice(0, limit);
+    if (!upcoming.length) {
+      return res.json({ games: [], note: "No hay partidos próximos en el calendario de ESPN." });
+    }
+    const league = nbaLeagueContext(completed);
+    const injuries = await nbaInjuries();
+    const games = await mapLimit(upcoming, 2, async g => {
+      const priorFor = id => completed.filter(e =>
+        String(e.home?.id) === String(id) || String(e.away?.id) === String(id));
+      const homePrior = priorFor(g.home.id);
+      const awayPrior = priorFor(g.away.id);
+      const homeRecent = homePrior.slice(-10);
+      const awayRecent = awayPrior.slice(-10);
+      const [homeDetails, awayDetails] = await Promise.all([
+        Promise.all(homeRecent.map(e => espnBoxDetails(e.id))),
+        Promise.all(awayRecent.map(e => espnBoxDetails(e.id)))
+      ]);
+      const boxes = [...homeDetails, ...awayDetails].flatMap(d => d.teams);
+      const home = computeEspnTeamStats(g.home.id, homePrior, g.home.name, boxes, "home");
+      const away = computeEspnTeamStats(g.away.id, awayPrior, g.away.name, boxes, "away");
+      const homePlayers = buildPlayerLines(
+        collectTeamPlayerLogs(homeDetails, homeRecent, g.home.id), away, league, injuries
+      );
+      const awayPlayers = buildPlayerLines(
+        collectTeamPlayerLogs(awayDetails, awayRecent, g.away.id), home, league, injuries
+      );
+      return {
+        id: g.id,
+        date: g.date,
+        home: { id: g.home.id, name: g.home.name, logo: g.home.logo },
+        away: { id: g.away.id, name: g.away.name, logo: g.away.logo },
+        players: [
+          ...homePlayers.map(p => ({ ...p, team: g.home.name, side: "home" })),
+          ...awayPlayers.map(p => ({ ...p, team: g.away.name, side: "away" }))
+        ]
+      };
+    });
+    const payload = {
+      generatedAt: new Date().toISOString(),
+      games,
+      note: "Proyecciones calculadas con los últimos 10 partidos de cada jugador y el estado actual de lesiones de ESPN. Las probabilidades son estimaciones del modelo, no cuotas de casa de apuestas ni garantías."
+    };
+    setCache(`nba:upcoming-players:${limit}`, payload);
+    res.json(payload);
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
+});
+
 function clampB(n, min, max) { return Math.max(min, Math.min(max, n)); }
 
 /* ---------- Reconstrucción de un partido ya jugado ---------- */
@@ -1523,8 +1599,8 @@ app.get("/api/backtest/nba-players", async (req, res) => {
       const detail = details[index];
       const evaluating = index >= evalStart;
       const sides = [
-        { teamId: String(g.home.id), opponentId: String(g.away.id) },
-        { teamId: String(g.away.id), opponentId: String(g.home.id) }
+        { teamId: String(g.home.id), opponentId: String(g.away.id), teamName: g.home.name },
+        { teamId: String(g.away.id), opponentId: String(g.home.id), teamName: g.away.name }
       ];
       for (const side of sides) {
         const teamNow = (detail.teams || []).find(t => String(t.teamId) === side.teamId);
@@ -1566,6 +1642,7 @@ app.get("/api/backtest/nba-players", async (req, res) => {
               const pickOver = pred.over >= 0.5;
               evaluations[stat].push({
                 date: g.date,
+                team: side.teamName,
                 player: entry.name,
                 predicted: pred.mean,
                 line: pred.line,

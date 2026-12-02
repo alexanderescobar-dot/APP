@@ -257,26 +257,43 @@
     </section>
 
     <section class="card" id="bt-players-card">
-      <h2>Verificación de líneas de jugadores NBA</h2>
-      <p class="hint">Compara las proyecciones de puntos, rebotes y asistencias con lo que realmente hicieron los jugadores. Cada línea usa solo los partidos anteriores del jugador, así que no hay fuga de datos. También se mide cuántos jugadores proyectados terminaron jugando.</p>
-      <div class="actions">
-        <button type="button" id="bt-players-btn">Verificar últimos 20 juegos</button>
-        <span id="bt-players-status" class="status"></span>
+      <h2>Líneas de jugadores NBA</h2>
+      <p class="hint">Verifica cómo se comportaron las proyecciones en partidos pasados o mira las líneas estimadas para los próximos juegos. Cada línea usa solo los partidos anteriores del jugador, sin fuga de datos.</p>
+      <div class="subtabs" id="bt-players-tabs">
+        <button type="button" class="subtab active" data-view="history">Verificar últimos 20 juegos</button>
+        <button type="button" class="subtab" data-view="upcoming">Siguientes partidos</button>
       </div>
-      <div id="bt-players-summary" class="probability" hidden></div>
-      <div class="table-wrap" id="bt-players-table-wrap" hidden>
-        <table>
-          <thead><tr><th>Estadística</th><th>N</th><th>MAE</th><th>Sesgo</th><th>Acierto pick</th><th>Brier</th><th>Alta confianza</th><th>DNP</th></tr></thead>
-          <tbody id="bt-players-rows"></tbody>
-        </table>
+
+      <div id="bt-players-history">
+        <div class="actions">
+          <button type="button" id="bt-players-btn">Verificar últimos 20 juegos</button>
+          <span id="bt-players-status" class="status"></span>
+        </div>
+        <div id="bt-players-summary" class="probability" hidden></div>
+        <div class="table-wrap" id="bt-players-table-wrap" hidden>
+          <table>
+            <thead><tr><th>Estadística</th><th>N</th><th>MAE</th><th>Sesgo</th><th>Acierto pick</th><th>Brier</th><th>Alta confianza</th><th>DNP</th></tr></thead>
+            <tbody id="bt-players-rows"></tbody>
+          </table>
+        </div>
+        <div class="table-wrap" id="bt-players-samples-wrap" hidden>
+          <table>
+            <thead><tr><th>Fecha</th><th>Equipo</th><th>Stat</th><th>Jugador</th><th>Línea</th><th>Prob. over</th><th>Proyección</th><th>Real</th><th>Resultado</th></tr></thead>
+            <tbody id="bt-players-samples"></tbody>
+          </table>
+        </div>
+        <p id="bt-players-note" class="hint"></p>
       </div>
-      <div class="table-wrap" id="bt-players-samples-wrap" hidden>
-        <table>
-          <thead><tr><th>Fecha</th><th>Stat</th><th>Jugador</th><th>Línea</th><th>Prob. over</th><th>Proyección</th><th>Real</th><th>Resultado</th></tr></thead>
-          <tbody id="bt-players-samples"></tbody>
-        </table>
+
+      <div id="bt-players-upcoming" hidden>
+        <div class="actions">
+          <button type="button" id="bt-upcoming-btn">Actualizar proyecciones</button>
+          <span id="bt-upcoming-status" class="status"></span>
+        </div>
+        <p class="hint"><span class="prop-legend prop-strong">Verde</span> = las 3 líneas más probables del juego; <span class="prop-legend prop-mid">verde suave</span> = el resto con 55% o más. La línea es una estimación del motor, no una cuota de casa de apuestas.</p>
+        <div id="bt-upcoming-list"></div>
+        <p id="bt-upcoming-note" class="hint"></p>
       </div>
-      <p id="bt-players-note" class="hint"></p>
     </section>
     </div>
 

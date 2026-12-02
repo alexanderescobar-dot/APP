@@ -354,6 +354,7 @@
           tr.className = r.hit === true ? "hit-row" : r.hit === false ? "miss-row" : "unknown-row";
           var d = new Date(r.date);
           addCell(tr, isNaN(d) ? r.date : d.toLocaleDateString());
+          addCell(tr, r.team || "-");
           addCell(tr, key);
           addCell(tr, r.player);
           addCell(tr, fmt(r.line, 1));
@@ -375,5 +376,115 @@
   }
 
   el("bt-players-btn").addEventListener("click", runPlayerBacktest);
+
+  var upcomingLoaded = false;
+  var upcomingLoading = false;
+  var playerViewButtons = document.querySelectorAll("#bt-players-tabs .subtab");
+
+  function switchPlayerView(view){
+    playerViewButtons.forEach(function(b){
+      b.classList.toggle("active", b.getAttribute("data-view") === view);
+    });
+    el("bt-players-history").hidden = view !== "history";
+    el("bt-players-upcoming").hidden = view !== "upcoming";
+    if(view === "upcoming" && !upcomingLoaded && !upcomingLoading) runUpcomingProjections();
+  }
+
+  function statCellInfo(stat){
+    if(!stat || stat.line == null || stat.over == null || stat.under == null){
+      return { text: "-", strength: 0, title: "" };
+    }
+    var over = stat.over >= 0.5;
+    var strength = Math.max(stat.over, stat.under) * 100;
+    return {
+      text: fmt(stat.line, 1) + " · " + fmt(strength, 0) + "% " + (over ? "O" : "U"),
+      strength: strength,
+      title: "Over " + fmt(stat.over * 100, 1) + "% · Under " + fmt(stat.under * 100, 1) + "%"
+    };
+  }
+
+  function renderUpcomingGame(g){
+    var card = document.createElement("div");
+    card.className = "upcoming-game";
+    var head = document.createElement("div");
+    head.className = "upcoming-head";
+    var d = new Date(g.date);
+    var dateText = isNaN(d)
+      ? g.date
+      : d.toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+    head.textContent = dateText + " · " + (g.away && g.away.name ? g.away.name : "Visitante") +
+      " @ " + (g.home && g.home.name ? g.home.name : "Local");
+    card.appendChild(head);
+
+    var wrap = document.createElement("div");
+    wrap.className = "table-wrap";
+    var table = document.createElement("table");
+    var thead = document.createElement("thead");
+    thead.innerHTML = "<tr><th>Equipo</th><th>Jugador</th><th>Estado</th><th>Min</th><th>PTS</th><th>REB</th><th>AST</th></tr>";
+    var tbody = document.createElement("tbody");
+    var colored = [];
+    (g.players || []).forEach(function(p){
+      var tr = document.createElement("tr");
+      if(p.available === false) tr.className = "unknown-row";
+      addCell(tr, p.team || "-");
+      addCell(tr, p.name || "-");
+      addCell(tr, p.status || (p.available === false ? "No disponible" : "Sin reporte"));
+      addCell(tr, fmt(p.minutes, 0));
+      ["pts", "reb", "ast"].forEach(function(key){
+        var info = statCellInfo(p[key]);
+        var td = document.createElement("td");
+        td.textContent = info.text;
+        td.title = info.title;
+        if(p.available !== false && info.strength >= 55) colored.push({ td: td, strength: info.strength });
+        tr.appendChild(td);
+      });
+      tbody.appendChild(tr);
+    });
+    // Las 3 líneas más probables del juego en verde fuerte; el resto (>=55%) en verde suave.
+    var top = new Set(
+      colored.slice()
+        .sort(function(a, b){ return b.strength - a.strength; })
+        .slice(0, 3)
+        .map(function(c){ return c.td; })
+    );
+    colored.forEach(function(c){
+      c.td.classList.add(top.has(c.td) ? "prop-strong" : "prop-mid");
+    });
+    table.appendChild(thead);
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+    card.appendChild(wrap);
+    return card;
+  }
+
+  async function runUpcomingProjections(){
+    if(upcomingLoading) return;
+    upcomingLoading = true;
+    setStatus("bt-upcoming-status", "Calculando proyecciones de los próximos juegos... puede tardar unos segundos.");
+    try {
+      var data = await fetchJson("/api/nba/upcoming-players?games=6");
+      var list = el("bt-upcoming-list");
+      list.innerHTML = "";
+      if(!data.games || !data.games.length){
+        setStatus("bt-upcoming-status", "No hay partidos próximos disponibles.");
+      } else {
+        data.games.forEach(function(g){ list.appendChild(renderUpcomingGame(g)); });
+        setStatus("bt-upcoming-status", "Listo: " + data.games.length + " partidos proyectados.");
+        upcomingLoaded = true;
+      }
+      el("bt-upcoming-note").textContent = data.note || "";
+    } catch(e){
+      setStatus("bt-upcoming-status", "Error: " + e.message, true);
+      upcomingLoaded = false;
+    } finally {
+      upcomingLoading = false;
+    }
+  }
+
+  playerViewButtons.forEach(function(b){
+    b.addEventListener("click", function(){ switchPlayerView(b.getAttribute("data-view")); });
+  });
+  el("bt-upcoming-btn").addEventListener("click", runUpcomingProjections);
+
   loadBtCompetitions();
 })();
