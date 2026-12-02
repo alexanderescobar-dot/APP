@@ -67,6 +67,11 @@
     return "Over " + fmt(stat.over * 100, 1) + "% · Under " + fmt(stat.under * 100, 1) + "%";
   }
 
+  function propStrength(stat){
+    if(!stat || stat.over == null) return 0;
+    return Math.max(stat.over, 1 - stat.over) * 100;
+  }
+
   function renderPlayers(players){
     var block = document.getElementById("nba-players-block");
     var body = document.getElementById("nba-players-body");
@@ -78,6 +83,7 @@
       home: selectedGame?.homeTeam?.name || "Local",
       away: selectedGame?.awayTeam?.name || "Visitante"
     };
+    var propCells = [];
     ["home", "away"].forEach(function(side){
       (players[side] || []).forEach(function(p){
         var tr = document.createElement("tr");
@@ -99,10 +105,27 @@
           if(i === 6) td.title = statTitle(p.reb);
           if(i === 7) td.title = statTitle(p.ast);
           if(i === 3 && p.statusNote) td.title = p.statusNote;
+          if(i >= 5 && p.available !== false){
+            var stat = i === 5 ? p.pts : i === 6 ? p.reb : p.ast;
+            propCells.push({ td: td, strength: propStrength(stat) });
+          }
           tr.appendChild(td);
         });
         body.appendChild(tr);
       });
+    });
+    // Las 3 líneas más probables del juego se pintan en verde fuerte; el resto
+    // con 55% o más queda en verde suave.
+    var strongSet = new Set(
+      propCells
+        .filter(function(c){ return c.strength >= 55; })
+        .sort(function(a, b){ return b.strength - a.strength; })
+        .slice(0, 3)
+        .map(function(c){ return c.td; })
+    );
+    propCells.forEach(function(c){
+      if(strongSet.has(c.td)) c.td.classList.add("prop-strong");
+      else if(c.strength >= 55) c.td.classList.add("prop-mid");
     });
     block.hidden = false;
   }
