@@ -280,8 +280,8 @@ export function weightedRate(windows, key, weights = DEFAULT_WINDOW_WEIGHTS) {
   let den = 0;
   for (const name of Object.keys(weights)) {
     const w = windows?.[name];
-    const weight = weights[name];
-    if (!w || !w.played) continue;
+    const weight = Number(weights[name]);
+    if (!w || !w.played || !Number.isFinite(weight) || weight <= 0) continue;
     const rate = Number(w[key]) / Number(w.played);
     if (!Number.isFinite(rate)) continue;
     num += rate * weight;
@@ -489,19 +489,21 @@ export function footballProjection(input = {}) {
   const awayVenueGF = awaySplit?.played ? awaySplit.gf / awaySplit.played : null;
   const awayVenueGA = awaySplit?.played ? awaySplit.ga / awaySplit.played : null;
 
-  const homeGFrate = blendVenue(homeOverallGF ?? lgHome, homeVenueGF, homeSplit?.played, 0.40);
-  const homeGArate = blendVenue(homeOverallGA ?? lgHome, homeVenueGA, homeSplit?.played, 0.40);
-  const awayGFrate = blendVenue(awayOverallGF ?? lgAway, awayVenueGF, awaySplit?.played, 0.40);
-  const awayGArate = blendVenue(awayOverallGA ?? lgAway, awayVenueGA, awaySplit?.played, 0.40);
+  const venueWeight = clamp(Number(options.venueWeight ?? 0.60), 0, 0.75);
+  const homeGFrate = blendVenue(homeOverallGF ?? lgHome, homeVenueGF, homeSplit?.played, venueWeight);
+  const homeGArate = blendVenue(homeOverallGA ?? lgHome, homeVenueGA, homeSplit?.played, venueWeight);
+  const awayGFrate = blendVenue(awayOverallGF ?? lgAway, awayVenueGF, awaySplit?.played, venueWeight);
+  const awayGArate = blendVenue(awayOverallGA ?? lgAway, awayVenueGA, awaySplit?.played, venueWeight);
 
   const homeN = home.windows?.last5?.played || home.played || 0;
   const awayN = away.windows?.last5?.played || away.played || 0;
+  const shrinkStrength = clamp(Number(options.shrinkStrength ?? 4), 0, 20);
   // Cada ataque/defensa se normaliza contra la media que corresponde a su condición.
   // Local ataca contra la media local y defiende contra la media visitante (y viceversa).
-  const homeAttack = shrinkRate(homeGFrate, homeN, lgHome, 4) / lgHome;
-  const homeDefense = shrinkRate(homeGArate, homeN, lgAway, 4) / lgAway;
-  const awayAttack = shrinkRate(awayGFrate, awayN, lgAway, 4) / lgAway;
-  const awayDefense = shrinkRate(awayGArate, awayN, lgHome, 4) / lgHome;
+  const homeAttack = shrinkRate(homeGFrate, homeN, lgHome, shrinkStrength) / lgHome;
+  const homeDefense = shrinkRate(homeGArate, homeN, lgAway, shrinkStrength) / lgAway;
+  const awayAttack = shrinkRate(awayGFrate, awayN, lgAway, shrinkStrength) / lgAway;
+  const awayDefense = shrinkRate(awayGArate, awayN, lgHome, shrinkStrength) / lgHome;
 
   const lambdaH = clamp(lgHome * homeAttack * awayDefense, 0.15, 4.5);
   const lambdaA = clamp(lgAway * awayAttack * homeDefense, 0.15, 4.5);
@@ -513,12 +515,33 @@ export function footballProjection(input = {}) {
   const homeElo = Number(home.elo) > 0 ? Number(home.elo) : 1500;
   const awayElo = Number(away.elo) > 0 ? Number(away.elo) : 1500;
   const elo = elo1x2(homeElo, awayElo, lgDraw, eloHomeAdv);
-  const eloWeight = clamp(Number(options.eloWeight ?? 0.30), 0, 0.6);
-  const p1x2 = normalizeProbs({
+  const eloWeight = clamp(Number(options.eloWeight ?? 0.45), 0, 0.6);
+  const raw1x2 = normalizeProbs({
     home: dc.home * (1 - eloWeight) + elo.home * eloWeight,
     draw: dc.draw * (1 - eloWeight) + elo.draw * eloWeight,
     away: dc.away * (1 - eloWeight) + elo.away * eloWeight
   });
+  // Calibración opcional: mezcla las probabilidades del modelo con las tasas
+  // base de la competición. Un valor pequeño corrige sobreconfianza sin borrar
+  // la señal del partido. Por defecto 0 (sin cambios).
+  const calibration = clamp(Number(options.calibration ?? 0), 0, 0.6);
+  const base1x2 = normalizeProbs({
+    home: Number(league.homeWinRate) > 0 ? Number(league.homeWinRate) : 0.45,
+    draw: lgDraw,
+    away: Number(league.awayWinRate) > 0 ? Number(league.awayWinRate) : 0.29
+  });
+  const p1x2 = normalizeProbs({
+    home: raw1x2.home * (1 - calibration) + base1x2.home * calibration,
+    draw: raw1x2.draw * (1 - calibration) + base1x2.draw * calibration,
+    away: raw1x2.away * (1 - calibration) + base1x2.away * calibration
+  });
+
+  const bttsCalibration = clamp(Number(options.bttsCalibration ?? 0), 0, 0.5);
+  const bttsBase = Number(league.bttsRate) > 0 ? Number(league.bttsRate) : 0.50;
+  const bttsYes = dc.bttsYes * (1 - bttsCalibration) + bttsBase * bttsCalibration;
+  const ouCalibration = clamp(Number(options.ouCalibration ?? 0), 0, 0.5);
+  const over25Base = Number(league.over25Rate) > 0 ? Number(league.over25Rate) : 0.52;
+  const over25 = dc.over25 * (1 - ouCalibration) + over25Base * ouCalibration;
 
   const odds1x2 = removeVig([odds.home, odds.draw, odds.away]);
   const bttsOdds = removeVig([odds.bttsYes, odds.bttsNo]);
@@ -531,12 +554,12 @@ export function footballProjection(input = {}) {
   addMarket(markets, { group: "Doble oportunidad", option: "1X", probability: p1x2.home + p1x2.draw });
   addMarket(markets, { group: "Doble oportunidad", option: "12", probability: p1x2.home + p1x2.away });
   addMarket(markets, { group: "Doble oportunidad", option: "X2", probability: p1x2.draw + p1x2.away });
-  addMarket(markets, { group: "BTTS", option: "Ambos marcan: Sí", probability: dc.bttsYes, odds: odds.bttsYes, fairProbability: bttsOdds.fair?.[0] });
-  addMarket(markets, { group: "BTTS", option: "Ambos marcan: No", probability: 1 - dc.bttsYes, odds: odds.bttsNo, fairProbability: bttsOdds.fair?.[1] });
+  addMarket(markets, { group: "BTTS", option: "Ambos marcan: Sí", probability: bttsYes, odds: odds.bttsYes, fairProbability: bttsOdds.fair?.[0] });
+  addMarket(markets, { group: "BTTS", option: "Ambos marcan: No", probability: 1 - bttsYes, odds: odds.bttsNo, fairProbability: bttsOdds.fair?.[1] });
   addMarket(markets, { group: "Goles", option: "Más de 1.5", probability: dc.over15 });
   addMarket(markets, { group: "Goles", option: "Menos de 1.5", probability: dc.under15 });
-  addMarket(markets, { group: "Goles", option: "Más de 2.5", probability: dc.over25, odds: odds.over25, fairProbability: ou25Odds.fair?.[0] });
-  addMarket(markets, { group: "Goles", option: "Menos de 2.5", probability: dc.under25, odds: odds.under25, fairProbability: ou25Odds.fair?.[1] });
+  addMarket(markets, { group: "Goles", option: "Más de 2.5", probability: over25, odds: odds.over25, fairProbability: ou25Odds.fair?.[0] });
+  addMarket(markets, { group: "Goles", option: "Menos de 2.5", probability: 1 - over25, odds: odds.under25, fairProbability: ou25Odds.fair?.[1] });
   addMarket(markets, { group: "Goles", option: "Más de 3.5", probability: dc.over35 });
   addMarket(markets, { group: "Goles", option: "Menos de 3.5", probability: dc.under35 });
 
@@ -583,6 +606,11 @@ export function footballProjection(input = {}) {
       counts: Object.values(counts).some(c => c.model === "neg-binomial") ? "Binomial negativa / Poisson" : "Poisson",
       rho,
       eloWeight,
+      venueWeight,
+      shrinkStrength,
+      calibration,
+      bttsCalibration,
+      ouCalibration,
       windowWeights: options.weights || DEFAULT_WINDOW_WEIGHTS
     },
     expected: {
@@ -597,10 +625,10 @@ export function footballProjection(input = {}) {
       home: p1x2.home,
       draw: p1x2.draw,
       away: p1x2.away,
-      bttsYes: dc.bttsYes,
-      bttsNo: 1 - dc.bttsYes,
+      bttsYes,
+      bttsNo: 1 - bttsYes,
       over15: dc.over15, under15: dc.under15,
-      over25: dc.over25, under25: dc.under25,
+      over25, under25: 1 - over25,
       over35: dc.over35, under35: dc.under35
     },
     counts,
@@ -645,9 +673,15 @@ export function nbaProjection(input = {}) {
   const options = input.options || {};
 
   const lgAvg = Number(league.avgPoints) > 0 ? Number(league.avgPoints) : 114;
-  const hca = Number(league.homeCourt) > 0 ? Number(league.homeCourt) : 3.0;
-  const sdMargin = Number(league.marginSd) > 0 ? Number(league.marginSd) : 11.5;
-  const sdTotal = Number(league.totalSd) > 0 ? Number(league.totalSd) : 17.0;
+  const hca = Number(options.homeCourt) > 0
+    ? Number(options.homeCourt)
+    : Number(league.homeCourt) > 0 ? Number(league.homeCourt) : 3.0;
+  const sdMargin = Number(options.marginSd) > 0
+    ? Number(options.marginSd)
+    : Number(league.marginSd) > 0 ? Number(league.marginSd) : 11.5;
+  const sdTotal = Number(options.totalSd) > 0
+    ? Number(options.totalSd)
+    : Number(league.totalSd) > 0 ? Number(league.totalSd) : 17.0;
 
   const homePF = weightedRate(home.windows, "pf", options.weights) ?? home.avgPF ?? lgAvg;
   const homePA = weightedRate(home.windows, "pa", options.weights) ?? home.avgPA ?? lgAvg;
@@ -658,20 +692,33 @@ export function nbaProjection(input = {}) {
   const awaySplit = away.windows?.away;
   const homeVenuePF = homeSplit?.played ? homeSplit.pf / homeSplit.played : null;
   const awayVenuePF = awaySplit?.played ? awaySplit.pf / awaySplit.played : null;
-  const homeOff = blendVenue(homePF, homeVenuePF, homeSplit?.played, 0.35);
-  const awayOff = blendVenue(awayPF, awayVenuePF, awaySplit?.played, 0.35);
+  const venueWeight = clamp(Number(options.venueWeight ?? 0.35), 0, 0.75);
+  const homeOff = blendVenue(homePF, homeVenuePF, homeSplit?.played, venueWeight);
+  const awayOff = blendVenue(awayPF, awayVenuePF, awaySplit?.played, venueWeight);
 
-  const expectedHome = (homeOff + awayPA) / 2 + hca / 2;
-  const expectedAway = (awayOff + homePA) / 2 - hca / 2;
-  const margin = expectedHome - expectedAway;
-  const total = expectedHome + expectedAway;
+  // Cuánto pesa el ataque propio frente a la defensa del rival. 0.5 = promedio.
+  const offenseWeight = clamp(Number(options.offenseWeight ?? 0.5), 0, 1);
+  const rawHome = homeOff * offenseWeight + awayPA * (1 - offenseWeight) + hca / 2;
+  const rawAway = awayOff * offenseWeight + homePA * (1 - offenseWeight) - hca / 2;
+  // Los totales y márgenes de una muestra corta suelen ser demasiado extremos.
+  // La regresión hacia la media corrige esa sobreconfianza sin borrar la señal.
+  const totalRegress = clamp(Number(options.totalRegress ?? 0.50), 0, 1);
+  const marginRegress = clamp(Number(options.marginRegress ?? 1), 0, 1);
+  const totalMean = 2 * lgAvg;
+  const margin = (rawHome - rawAway) * marginRegress;
+  const total = totalMean + ((rawHome + rawAway) - totalMean) * totalRegress;
+  const expectedHome = (total + margin) / 2;
+  const expectedAway = (total - margin) / 2;
 
   const pHomeModel = clamp(normalCdf(margin, 0, sdMargin), 0.01, 0.99);
   const homeElo = Number(home.elo) > 0 ? Number(home.elo) : 1500;
   const awayElo = Number(away.elo) > 0 ? Number(away.elo) : 1500;
   const eloHome = eloExpected(homeElo, awayElo, Number(league.eloHomeAdvantage) > 0 ? Number(league.eloHomeAdvantage) : 100);
   const eloWeight = clamp(Number(options.eloWeight ?? 0.30), 0, 0.6);
-  const pHome = clamp(pHomeModel * (1 - eloWeight) + eloHome * eloWeight, 0.01, 0.99);
+  const rawHomeProb = clamp(pHomeModel * (1 - eloWeight) + eloHome * eloWeight, 0.01, 0.99);
+  const calibration = clamp(Number(options.calibration ?? 0), 0, 0.5);
+  const baseHome = Number(league.homeWinRate) > 0 ? Number(league.homeWinRate) : 0.55;
+  const pHome = clamp(rawHomeProb * (1 - calibration) + baseHome * calibration, 0.01, 0.99);
 
   const markets = [];
   const mlOdds = removeVig([odds.home, odds.away]);
@@ -750,6 +797,11 @@ export function nbaProjection(input = {}) {
       marginSd: sdMargin,
       totalSd: sdTotal,
       eloWeight,
+      venueWeight,
+      offenseWeight,
+      totalRegress,
+      marginRegress,
+      calibration,
       windowWeights: options.weights || DEFAULT_WINDOW_WEIGHTS
     },
     expected: {
@@ -804,15 +856,24 @@ export function playerStatProjection(input = {}) {
   if (!n) {
     return { mean: null, sd: null, line: input.line ?? null, over: null, under: null, n: 0, reliability: 0 };
   }
-  const recent = values.slice(-(input.maxGames || 8));
+  const maxGames = clamp(Math.round(Number(input.maxGames) || 8), 3, 20);
+  const decay = clamp(Number(input.decay) || 0.85, 0.5, 0.99);
+  const recent = values.slice(-maxGames);
   let weightSum = 0;
   let weighted = 0;
   recent.forEach((v, i) => {
-    const w = Math.pow(0.85, recent.length - 1 - i);
+    const w = Math.pow(decay, recent.length - 1 - i);
     weightSum += w;
     weighted += v * w;
   });
-  const rawMean = weightSum ? weighted / weightSum : mean(recent);
+  let rawMean = weightSum ? weighted / weightSum : mean(recent);
+  // Regresión suave hacia el promedio de toda la muestra disponible. Reduce
+  // el ruido de rachas cortas sin eliminar la ponderación por recencia.
+  const priorStrength = clamp(Number(input.priorStrength) || 0, 0, 20);
+  const overall = mean(values);
+  if (priorStrength > 0 && overall != null) {
+    rawMean = (rawMean * recent.length + overall * priorStrength) / (recent.length + priorStrength);
+  }
   const factor = clamp(Number(input.factor) > 0 ? Number(input.factor) : 1, 0.85, 1.15);
   const projected = rawMean * factor;
   const sampleSd = recent.length > 1 ? Math.sqrt(variance(recent)) : null;
@@ -863,10 +924,17 @@ export function evaluateNbaMatch(projection, actual) {
   const ag = Number(actual?.away);
   if (!Number.isFinite(hg) || !Number.isFinite(ag)) return null;
   const homeWon = hg > ag;
+  const totalLine = Number(actual?.line);
+  const over = projection.probabilities.over;
+  const hasOver = over != null && Number.isFinite(totalLine);
+  const overHit = hasOver ? hg + ag > totalLine : null;
   return {
     winner: { probability: projection.probabilities.homeWin, outcome: homeWon },
     brier: binaryBrier(projection.probabilities.homeWin, homeWon),
     logLoss: binaryLogLoss(projection.probabilities.homeWin, homeWon),
+    ouPair: hasOver ? { probability: over, outcome: overHit } : null,
+    ouBrier: hasOver ? binaryBrier(over, overHit) : null,
+    ouLogLoss: hasOver ? binaryLogLoss(over, overHit) : null,
     maeTotal: mae(projection.expected.total, hg + ag),
     maeMargin: mae(projection.expected.margin, hg - ag),
     totalError: (hg + ag) - projection.expected.total,
@@ -902,7 +970,7 @@ export function aggregateEvaluations(records) {
     maeTotal: avg("maeTotal"),
     maeMargin: avg("maeMargin"),
     calibration: calibrationBins(
-      valid.flatMap(r => [r.winner, r.bttsPair, r.over25Pair]).filter(Boolean),
+      valid.flatMap(r => [r.winner, r.bttsPair, r.over25Pair, r.ouPair]).filter(Boolean),
       10
     )
   };
