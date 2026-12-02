@@ -412,6 +412,58 @@ function countOver(meanValue, line, dispersion = 1) {
   return { over: clamp(1 - cdf, 0, 1), under: clamp(cdf, 0, 1) };
 }
 
+export function confidenceLabel(probability) {
+  if (probability >= 80) return "Muy alta";
+  if (probability >= 70) return "Alta";
+  if (probability >= 60) return "Moderada";
+  return "Baja";
+}
+
+/**
+ * Resume los mercados con mayor probabilidad evitando picks contradictorios:
+ * se elige como máximo una opción por familia (resultado, goles, BTTS, etc.).
+ */
+function selectHighlights(markets, families, threshold = 60, limit = 5) {
+  const picked = [];
+  for (const family of families) {
+    const candidates = markets
+      .filter(m => family.test(m) && Number.isFinite(m.probability))
+      .sort((a, b) => b.probability - a.probability)
+      .slice(0, family.limit || 1);
+    for (const m of candidates) {
+      if (m.probability < threshold) continue;
+      picked.push({
+        group: family.label,
+        option: m.option,
+        probability: m.probability,
+        confidence: confidenceLabel(m.probability)
+      });
+    }
+  }
+  return picked.sort((a, b) => b.probability - a.probability).slice(0, limit);
+}
+
+const FOOTBALL_HIGHLIGHT_FAMILIES = [
+  { label: "Resultado", test: m => m.group === "1X2" || m.group === "Doble oportunidad" },
+  { label: "Goles", test: m => m.group === "Goles" },
+  { label: "BTTS", test: m => m.group === "BTTS" },
+  { label: "Tarjetas", test: m => m.group.startsWith("Tarjetas") },
+  { label: "Tiros", test: m => m.group.startsWith("Tiros") },
+  { label: "Córners", test: m => m.group.startsWith("Córners") }
+];
+
+const NBA_HIGHLIGHT_FAMILIES = [
+  { label: "Ganador", test: m => m.group === "Ganador" },
+  { label: "Handicap", test: m => m.group === "Handicap" || m.group === "Handicap (umbral)" },
+  { label: "Total puntos", test: m => m.group === "Total puntos" || m.group === "Total (umbral)" },
+  { label: "Total equipo", test: m => m.group === "Total equipo" || m.group === "Total equipo (umbral)" },
+  { label: "Jugador", test: m => m.group === "Jugador", limit: 2 },
+  { label: "Triples", test: m => m.group.startsWith("Triples") },
+  { label: "Rebotes", test: m => m.group.startsWith("Rebotes") },
+  { label: "Asistencias", test: m => m.group.startsWith("Asistencias") }
+];
+
+
 export function footballProjection(input = {}) {
   const home = input.home || {};
   const away = input.away || {};
@@ -521,6 +573,7 @@ export function footballProjection(input = {}) {
   }
 
   const valueBets = markets.filter(m => m.ev != null && m.ev > 0);
+  const highlights = selectHighlights(markets, FOOTBALL_HIGHLIGHT_FAMILIES);
 
   return {
     sport: "football",
@@ -571,6 +624,8 @@ export function footballProjection(input = {}) {
     },
     markets,
     valueBets,
+    highlights,
+    likelyScore: dc.scores?.[0] || null,
     warnings: [
       !home.windows?.home?.played ? "Sin muestra local suficiente: se usó el rendimiento global." : null,
       !away.windows?.away?.played ? "Sin muestra visitante suficiente: se usó el rendimiento global." : null,
@@ -665,6 +720,27 @@ export function nbaProjection(input = {}) {
     addMarket(markets, { group: label + " (est.)", option: "Menos de " + line, probability: 1 - over });
   }
 
+  // Umbrales conservadores para el resumen de "muy probable". No son líneas
+  // de casa de apuestas: son umbrales derivados de la distribución del motor.
+  const extraMarkets = [];
+  const halfLine = value => Math.round(value - 0.5) + 0.5;
+  const safe = 0.9;
+  const totalLow = halfLine(total - sdTotal * safe);
+  const totalHigh = halfLine(total + sdTotal * safe);
+  addMarket(extraMarkets, { group: "Total (umbral)", option: "Más de " + totalLow, probability: 1 - normalCdf(totalLow, total, sdTotal) });
+  addMarket(extraMarkets, { group: "Total (umbral)", option: "Menos de " + totalHigh, probability: normalCdf(totalHigh, total, sdTotal) });
+
+  const marginLine = halfLine(sdMargin * safe);
+  addMarket(extraMarkets, { group: "Handicap (umbral)", option: `${home.name || "Local"} +${marginLine}`, probability: 1 - normalCdf(-marginLine, margin, sdMargin) });
+  addMarket(extraMarkets, { group: "Handicap (umbral)", option: `${away.name || "Visitante"} +${marginLine}`, probability: normalCdf(marginLine, margin, sdMargin) });
+
+  for (const [name, expected] of [[home.name || "Local", expectedHome], [away.name || "Visitante", expectedAway]]) {
+    const low = halfLine(expected - 10.5 * safe);
+    const high = halfLine(expected + 10.5 * safe);
+    addMarket(extraMarkets, { group: "Total equipo (umbral)", option: name + " más de " + low, probability: 1 - normalCdf(low, expected, 10.5) });
+    addMarket(extraMarkets, { group: "Total equipo (umbral)", option: name + " menos de " + high, probability: normalCdf(high, expected, 10.5) });
+  }
+
   return {
     sport: "nba",
     model: {
@@ -700,16 +776,65 @@ export function nbaProjection(input = {}) {
     },
     markets,
     valueBets: markets.filter(m => m.ev != null && m.ev > 0),
+    highlights: selectHighlights(markets.concat(extraMarkets), NBA_HIGHLIGHT_FAMILIES, 60),
     warnings: [
       !Number.isFinite(Number(odds.home)) ? "Sin cuotas de ganador: no se pudo calcular EV." : null
     ].filter(Boolean)
   };
 }
 
+/* ---------------------- Líneas de jugadores (props) ---------------------- */
+
+/** Línea de casa con medio punto, evitando empates (push). */
+export function propLine(value) {
+  const v = Number(value);
+  if (!Number.isFinite(v)) return null;
+  return round(Math.round(v - 0.5) + 0.5, 1);
+}
+
+/**
+ * Proyección de una estadística de jugador a partir de sus últimos juegos.
+ * Pondera más lo reciente, calcula desviación real y probabilidad normal.
+ */
+export function playerStatProjection(input = {}) {
+  const values = (input.games || [])
+    .filter(g => g && !g.dnp && Number.isFinite(Number(g.value)))
+    .map(g => Number(g.value));
+  const n = values.length;
+  if (!n) {
+    return { mean: null, sd: null, line: input.line ?? null, over: null, under: null, n: 0, reliability: 0 };
+  }
+  const recent = values.slice(-(input.maxGames || 8));
+  let weightSum = 0;
+  let weighted = 0;
+  recent.forEach((v, i) => {
+    const w = Math.pow(0.85, recent.length - 1 - i);
+    weightSum += w;
+    weighted += v * w;
+  });
+  const rawMean = weightSum ? weighted / weightSum : mean(recent);
+  const factor = clamp(Number(input.factor) > 0 ? Number(input.factor) : 1, 0.85, 1.15);
+  const projected = rawMean * factor;
+  const sampleSd = recent.length > 1 ? Math.sqrt(variance(recent)) : null;
+  const floor = Number(input.sdFloor) > 0 ? Number(input.sdFloor) : 1;
+  const sd = Math.max(Number.isFinite(sampleSd) ? sampleSd : 0, floor);
+  const line = Number.isFinite(Number(input.line)) ? Number(input.line) : propLine(projected);
+  const over = line == null ? null : clamp(1 - normalCdf(line, projected, sd), 0.01, 0.99);
+  return {
+    stat: input.stat || null,
+    mean: round(projected, 2),
+    sd: round(sd, 2),
+    line,
+    over: over == null ? null : round(over, 4),
+    under: over == null ? null : round(1 - over, 4),
+    n,
+    reliability: round(n / (n + 4), 3)
+  };
+}
+
 /* ------------------------- Evaluación de backtesting --------------------- */
 
-export function evaluateFootballMatch(projection, actual) {
-  const hg = Number(actual?.home);
+export function evaluateFootballMatch(projection, actual) {  const hg = Number(actual?.home);
   const ag = Number(actual?.away);
   if (!Number.isFinite(hg) || !Number.isFinite(ag)) return null;
   const actual1x2 = hg > ag ? 0 : hg === ag ? 1 : 2;

@@ -12,7 +12,100 @@
   }
 
   var API_BASE = window.location.protocol === "file:" ? "http://localhost:3002" : "";
-  var currentGames = []; var selectedGame = null;
+  var currentGames = []; var selectedGame = null; var currentPlayers = null;
+
+  function confidenceClass(label){
+    return "conf-" + String(label || "").toLowerCase().replace(/\s+/g, "-");
+  }
+
+  function renderHighlights(highlights){
+    var box = document.getElementById("nba-highlights");
+    if(!box) return;
+    box.innerHTML = "";
+    if(!highlights || !highlights.length){ box.hidden = true; return; }
+    var title = document.createElement("h3");
+    title.textContent = "Lo más probable según el modelo";
+    box.appendChild(title);
+    var grid = document.createElement("div");
+    grid.className = "highlight-grid";
+    highlights.forEach(function(item){
+      var div = document.createElement("div");
+      div.className = "highlight-item";
+      var group = document.createElement("span");
+      group.className = "highlight-group";
+      group.textContent = item.group;
+      var option = document.createElement("strong");
+      option.textContent = item.option;
+      var prob = document.createElement("span");
+      prob.className = "highlight-prob";
+      prob.textContent = fmt(item.probability, 1) + "%";
+      var conf = document.createElement("span");
+      conf.className = "badge-conf " + confidenceClass(item.confidence);
+      conf.textContent = item.confidence;
+      div.appendChild(group); div.appendChild(option); div.appendChild(prob); div.appendChild(conf);
+      grid.appendChild(div);
+    });
+    box.appendChild(grid);
+    var note = document.createElement("p");
+    note.className = "hint";
+    note.textContent = "Los umbrales de total/handicap son estimaciones del motor, no líneas de casa de apuestas. No son garantías.";
+    box.appendChild(note);
+    box.hidden = false;
+  }
+
+  function statCell(stat){
+    if(!stat || stat.line == null) return "-";
+    if(stat.over == null) return fmt(stat.line, 1);
+    var over = stat.over * 100;
+    var pick = over >= 50 ? "O" : "U";
+    var pct = over >= 50 ? over : 100 - over;
+    return fmt(stat.line, 1) + " · " + fmt(pct, 0) + "% " + pick;
+  }
+
+  function statTitle(stat){
+    if(!stat || stat.over == null) return "";
+    return "Over " + fmt(stat.over * 100, 1) + "% · Under " + fmt(stat.under * 100, 1) + "%";
+  }
+
+  function renderPlayers(players){
+    var block = document.getElementById("nba-players-block");
+    var body = document.getElementById("nba-players-body");
+    if(!block || !body) return;
+    var hasAny = players && ((players.home || []).length || (players.away || []).length);
+    if(!hasAny){ block.hidden = true; return; }
+    body.innerHTML = "";
+    var names = {
+      home: selectedGame?.homeTeam?.name || "Local",
+      away: selectedGame?.awayTeam?.name || "Visitante"
+    };
+    ["home", "away"].forEach(function(side){
+      (players[side] || []).forEach(function(p){
+        var tr = document.createElement("tr");
+        if(p.available === false) tr.className = "unknown-row";
+        var cells = [
+          names[side],
+          p.name,
+          p.position || "-",
+          p.status || (p.available === false ? "No disponible" : "Sin reporte"),
+          fmt(p.minutes, 0),
+          statCell(p.pts),
+          statCell(p.reb),
+          statCell(p.ast)
+        ];
+        cells.forEach(function(value, i){
+          var td = document.createElement("td");
+          td.textContent = value;
+          if(i === 5) td.title = statTitle(p.pts);
+          if(i === 6) td.title = statTitle(p.reb);
+          if(i === 7) td.title = statTitle(p.ast);
+          if(i === 3 && p.statusNote) td.title = p.statusNote;
+          tr.appendChild(td);
+        });
+        body.appendChild(tr);
+      });
+    });
+    block.hidden = false;
+  }
 
   function setStatus(msg, err){ var el=document.getElementById("nba-status"); el.textContent=msg||""; el.className="status"+(err?" error":""); }
   async function fetchJson(url, options){
@@ -103,6 +196,8 @@
     }
 
     var fav = homeWin>=awayWin ? a.name : b.name;
+    renderHighlights(projection.highlights);
+    renderPlayers(currentPlayers);
     var warn = (projection.warnings || []).length ? " Avisos: " + projection.warnings.join(" ") : "";
     document.getElementById("nba-summary-text").textContent =
       (selectedGame ? (selectedGame.homeTeam.name+" (Local) vs "+selectedGame.awayTeam.name+" (Visitante). ") : "") +
@@ -170,6 +265,7 @@
       selectedWindows.home = data.home;
       selectedWindows.away = data.away;
       selectedLeague = data.league || null;
+      currentPlayers = data.players || null;
       teamElo.A = data.home?.elo ?? null;
       teamElo.B = data.away?.elo ?? null;
       var h=data.home, a=data.away, est=data.estimated, statsSource = est?.source || "estimated";

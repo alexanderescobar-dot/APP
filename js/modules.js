@@ -28,7 +28,7 @@
     var d = document.createElement("div");
     d.className = "prob-box";
     d.innerHTML = "<div>" + label + "</div><div class='value'>" + value + (suffix || "") + "</div>";
-    el("bt-summary").appendChild(d);
+    (box || el("bt-summary")).appendChild(d);
   }
 
   var btMatches = [];
@@ -322,5 +322,58 @@
     var f = el("ai-file").files && el("ai-file").files[0];
     if(f) showAiPreview(f);
   });
+  async function runPlayerBacktest(){
+    setStatus("bt-players-status", "Verificando líneas de jugadores... puede tardar unos segundos.");
+    try {
+      var data = await fetchJson("/api/backtest/nba-players?games=20");
+      var order = ["PTS", "REB", "AST"];
+      var rows = el("bt-players-rows"); rows.innerHTML = "";
+      order.forEach(function(key){
+        var s = data.stats[key];
+        var tr = document.createElement("tr");
+        addCell(tr, key);
+        addCell(tr, s.n);
+        addCell(tr, s.mae == null ? "-" : fmt(s.mae, 2));
+        addCell(tr, s.bias == null ? "-" : (s.bias > 0 ? "+" : "") + fmt(s.bias, 2));
+        addCell(tr, s.pickAcc == null ? "-" : fmt(s.pickAcc, 1) + "%");
+        addCell(tr, s.brier == null ? "-" : fmt(s.brier, 4));
+        addCell(tr, s.highConfidence.n ? fmt(s.highConfidence.acc, 1) + "% (" + s.highConfidence.n + ")" : "-");
+        addCell(tr, s.dnp);
+        rows.appendChild(tr);
+      });
+      var totalN = order.reduce(function(a, k){ return a + (data.stats[k].n || 0); }, 0);
+      var box = el("bt-players-summary"); box.innerHTML = "";
+      addProb(box, "Líneas evaluadas", totalN, "");
+      addProb(box, "Juegos verificados", data.games, "");
+      addProb(box, "Jugadores que jugaron", data.availability.played + "/" + data.availability.projected, "");
+      addProb(box, "DNP detectados", data.availability.dnp, "");
+      var sbody = el("bt-players-samples"); sbody.innerHTML = "";
+      order.forEach(function(key){
+        (data.samples[key] || []).forEach(function(r){
+          var tr = document.createElement("tr");
+          tr.className = r.hit === true ? "hit-row" : r.hit === false ? "miss-row" : "unknown-row";
+          var d = new Date(r.date);
+          addCell(tr, isNaN(d) ? r.date : d.toLocaleDateString());
+          addCell(tr, key);
+          addCell(tr, r.player);
+          addCell(tr, fmt(r.line, 1));
+          addCell(tr, fmt(r.probOver * 100, 1) + "%");
+          addCell(tr, fmt(r.predicted, 1));
+          addCell(tr, r.actual);
+          addCell(tr, r.hit === true ? "✔ cumplido" : r.hit === false ? "✘ fallado" : "— sin dato");
+          sbody.appendChild(tr);
+        });
+      });
+      el("bt-players-table-wrap").hidden = false;
+      el("bt-players-samples-wrap").hidden = false;
+      box.hidden = false;
+      el("bt-players-note").textContent = data.note || "";
+      setStatus("bt-players-status", "Listo: " + totalN + " líneas evaluadas en " + data.games + " juegos.");
+    } catch(e){
+      setStatus("bt-players-status", "Error: " + e.message, true);
+    }
+  }
+
+  el("bt-players-btn").addEventListener("click", runPlayerBacktest);
   loadBtCompetitions();
 })();

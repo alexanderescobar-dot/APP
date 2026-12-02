@@ -107,6 +107,7 @@
       <div class="table-wrap"><table><thead><tr><th>Mercado</th><th>Resultado</th><th>Probabilidad</th></tr></thead><tbody id="markets-body"></tbody></table></div>
       <h3>Métricas por equipo</h3>
       <div class="table-wrap"><table><thead><tr><th>Métrica</th><th id="thA">Local</th><th id="thB">Visitante</th></tr></thead><tbody id="results-body"></tbody></table></div>
+      <div id="highlights" class="highlights" hidden></div>
       <div class="summary"><h3>Resumen del análisis</h3><p id="summary-text"></p><p class="hint">Estimación estadística basada en datos disponibles. No garantiza resultados.</p></div>
     </section>
     </div>
@@ -114,7 +115,7 @@
     <div id="module-nba" class="module" hidden>
     <section class="card">
       <h2>Buscar juego NBA</h2>
-      <p class="hint">Carga próximos juegos NBA desde ESPN (gratis, sin key). Selecciona un juego para autocompletar promedios reales de los últimos 5 partidos.</p>
+      <p class="hint">Carga próximos juegos NBA desde ESPN (gratis, sin key). Selecciona un juego para autocompletar promedios reales de los últimos 10 partidos.</p>
       <div class="actions">
         <button type="button" id="nba-load-btn">Cargar próximos juegos NBA</button>
         <span id="nba-status" class="status"></span>
@@ -126,7 +127,7 @@
 
     <section class="card">
       <h2>Datos NBA</h2>
-      <p class="hint">Puntos, 3PT, rebotes, asistencias y robos se basan en los últimos 5 juegos cuando hay datos. Si algún dato falta se marca como <span class="badge-est">estimado</span>; todo es editable.</p>
+      <p class="hint">Puntos, 3PT, rebotes, asistencias y robos se basan en los últimos 10 juegos cuando hay datos. Si algún dato falta se marca como <span class="badge-est">estimado</span>; todo es editable.</p>
       <form id="nba-form">
         <div class="grid-2">
           <div class="team-block">
@@ -184,6 +185,17 @@
       <div id="nba-probability" class="probability"></div>
       <h3>Mercados de probabilidad</h3>
       <div class="table-wrap"><table><thead><tr><th>Mercado</th><th>Resultado</th><th>Probabilidad</th></tr></thead><tbody id="nba-markets-body"></tbody></table></div>
+      <div id="nba-highlights" class="highlights" hidden></div>
+      <div id="nba-players-block" hidden>
+        <h3>Líneas de jugadores (estimadas)</h3>
+        <p class="hint">Promedios ponderados de los últimos partidos y estado de lesiones según ESPN. La línea es una estimación del motor, no una cuota de casa de apuestas.</p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Equipo</th><th>Jugador</th><th>Pos.</th><th>Estado</th><th>Min.</th><th>PTS</th><th>REB</th><th>AST</th></tr></thead>
+            <tbody id="nba-players-body"></tbody>
+          </table>
+        </div>
+      </div>
       <div class="summary"><h3>Resumen NBA</h3><p id="nba-summary-text"></p><p class="hint">Estimación estadística/heurística basada en promedios. No garantiza resultados.</p></div>
     </section>
     </div>
@@ -242,6 +254,29 @@
         </table>
       </div>
       <p class="hint"><span class="badge-hit">Verde</span> = la línea se cumplió. <span class="badge-miss">Rojo</span> = no se cumplió. Gris = sin dato real disponible. Las probabilidades son estimaciones, no garantías.</p>
+    </section>
+
+    <section class="card" id="bt-players-card">
+      <h2>Verificación de líneas de jugadores NBA</h2>
+      <p class="hint">Compara las proyecciones de puntos, rebotes y asistencias con lo que realmente hicieron los jugadores. Cada línea usa solo los partidos anteriores del jugador, así que no hay fuga de datos. También se mide cuántos jugadores proyectados terminaron jugando.</p>
+      <div class="actions">
+        <button type="button" id="bt-players-btn">Verificar últimos 20 juegos</button>
+        <span id="bt-players-status" class="status"></span>
+      </div>
+      <div id="bt-players-summary" class="probability" hidden></div>
+      <div class="table-wrap" id="bt-players-table-wrap" hidden>
+        <table>
+          <thead><tr><th>Estadística</th><th>N</th><th>MAE</th><th>Sesgo</th><th>Acierto pick</th><th>Brier</th><th>Alta confianza</th><th>DNP</th></tr></thead>
+          <tbody id="bt-players-rows"></tbody>
+        </table>
+      </div>
+      <div class="table-wrap" id="bt-players-samples-wrap" hidden>
+        <table>
+          <thead><tr><th>Fecha</th><th>Stat</th><th>Jugador</th><th>Línea</th><th>Prob. over</th><th>Proyección</th><th>Real</th><th>Resultado</th></tr></thead>
+          <tbody id="bt-players-samples"></tbody>
+        </table>
+      </div>
+      <p id="bt-players-note" class="hint"></p>
     </section>
     </div>
 

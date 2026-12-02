@@ -131,8 +131,49 @@ function addMarket(body, market, result, prob) {
   body.appendChild(tr);
 }
 
-function buildSummary(a, b, analysis, matchInfo) {
-  var p = analysis.p1x2, g = analysis.goals, e = analysis.expected || {};
+function confidenceClass(label) {
+  return "conf-" + String(label || "").toLowerCase().replace(/\s+/g, "-");
+}
+
+function renderHighlights(id, highlights, note) {
+  var box = document.getElementById(id);
+  if (!box) return;
+  box.innerHTML = "";
+  if (!highlights || !highlights.length) { box.hidden = true; return; }
+  var title = document.createElement("h3");
+  title.textContent = "Lo más probable según el modelo";
+  box.appendChild(title);
+  var grid = document.createElement("div");
+  grid.className = "highlight-grid";
+  highlights.forEach(function(item) {
+    var div = document.createElement("div");
+    div.className = "highlight-item";
+    var group = document.createElement("span");
+    group.className = "highlight-group";
+    group.textContent = item.group;
+    var option = document.createElement("strong");
+    option.textContent = item.option;
+    var prob = document.createElement("span");
+    prob.className = "highlight-prob";
+    prob.textContent = fmt(item.probability, 1) + "%";
+    var conf = document.createElement("span");
+    conf.className = "badge-conf " + confidenceClass(item.confidence);
+    conf.textContent = item.confidence;
+    div.appendChild(group);
+    div.appendChild(option);
+    div.appendChild(prob);
+    div.appendChild(conf);
+    grid.appendChild(div);
+  });
+  box.appendChild(grid);
+  var footer = document.createElement("p");
+  footer.className = "hint";
+  footer.textContent = note || "Probabilidades estimadas por el motor. No son garantías ni cuotas de casa de apuestas.";
+  box.appendChild(footer);
+  box.hidden = false;
+}
+
+function buildSummary(a, b, analysis, matchInfo) {  var p = analysis.p1x2, g = analysis.goals, e = analysis.expected || {};
   var favorite = p.home > p.away ? a.name : b.name;
   var diff = Math.abs(p.home - p.away);
   var balance = diff < 8 ? "un partido equilibrado" : "una ventaja estimada para " + favorite;
@@ -190,6 +231,12 @@ function renderAnalysis(a, b, analysis, matchInfo) {
   addRow(body, "Córners promedio", fmt(a.corners), fmt(b.corners));
   addRow(body, "Tarjetas amarillas prom.", fmt(a.yc), fmt(b.yc));
   addRow(body, "Tarjetas rojas prom.", fmt(a.rc), fmt(b.rc));
+
+  var likelyNote = analysis.likelyScore
+    ? "Marcador más probable: " + analysis.likelyScore.home + " - " + analysis.likelyScore.away +
+      " (" + fmt(analysis.likelyScore.probability * 100, 1) + "%). Probabilidades estimadas; no son garantías."
+    : null;
+  renderHighlights("highlights", analysis.highlights, likelyNote);
 
   document.getElementById("summary-text").textContent = buildSummary(a, b, analysis, matchInfo);
   document.getElementById("results").hidden = false;

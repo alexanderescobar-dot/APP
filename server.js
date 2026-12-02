@@ -11,6 +11,10 @@ import {
   aggregateEvaluations,
   impliedProbability,
   removeVig,
+  normalCdf,
+  playerStatProjection,
+  calibrationBins,
+  confidenceLabel,
   round
 } from "./engine.js";
 
@@ -457,6 +461,8 @@ function buildFootballAnalysis(a, b, defaults, lines, context = {}) {
     model: projection.model,
     markets: projection.markets,
     valueBets: projection.valueBets,
+    highlights: projection.highlights,
+    likelyScore: projection.likelyScore,
     warnings: projection.warnings,
     projection,
     names: { home: a.name, away: b.name }
@@ -747,18 +753,176 @@ function boxStat(teamBox, name) {
   return Number(String(raw).split("-")[0]);
 }
 
-async function espnBoxStats(eventId, teamId) {
-  const data = await espn(`/summary?event=${encodeURIComponent(eventId)}`);
-  const t = (data.boxscore?.teams || []).find(x => String(x.team?.id) === String(teamId));
-  if (!t) return null;
-  return {
-    eventId, teamId,
-    threePT: boxStat(t, "threePointFieldGoalsMade-threePointFieldGoalsAttempted"),
-    rebounds: boxStat(t, "totalRebounds"),
-    assists: boxStat(t, "assists"),
-    steals: boxStat(t, "steals")
-  };
+function parseMadeStat(raw) {
+  const n = Number(String(raw ?? "").split("-")[0]);
+  return Number.isFinite(n) ? n : null;
 }
+
+function parseBoxPlayers(data) {
+  const teams = [];
+  for (const team of data.boxscore?.players || []) {
+    const block = (team.statistics || [])[0] || {};
+    const names = block.names || [];
+    const teamId = String(team.team?.id ?? "");
+    const teamBox = (data.boxscore?.teams || []).find(x => String(x.team?.id) === teamId);
+    const players = (block.athletes || []).map(a => {
+      const athlete = a.athlete || {};
+      const stats = a.stats || [];
+      const value = key => {
+        const i = names.indexOf(key);
+        if (i < 0 || stats[i] == null || stats[i] === "" || stats[i] === "--") return null;
+        const n = Number(stats[i]);
+        return Number.isFinite(n) ? n : null;
+      };
+      const minutes = value("MIN");
+      const threeIndex = names.indexOf("3PT");
+      const dnp = !!a.didNotPlay || stats.length === 0 || (minutes != null && minutes <= 0);
+      return {
+        id: athlete.id,
+        name: athlete.displayName || athlete.shortName || "Jugador",
+        position: athlete.position?.abbreviation || athlete.position?.name || null,
+        starter: !!a.starter,
+        dnp,
+        minutes: minutes ?? 0,
+        pts: value("PTS"),
+        reb: value("REB"),
+        ast: value("AST"),
+        threePT: threeIndex >= 0 ? parseMadeStat(stats[threeIndex]) : null,
+        stl: value("STL"),
+        blk: value("BLK"),
+        tov: value("TO")
+      };
+    });
+    teams.push({
+      teamId,
+      threePT: teamBox ? boxStat(teamBox, "threePointFieldGoalsMade-threePointFieldGoalsAttempted") : null,
+      rebounds: teamBox ? boxStat(teamBox, "totalRebounds") : null,
+      assists: teamBox ? boxStat(teamBox, "assists") : null,
+      steals: teamBox ? boxStat(teamBox, "steals") : null,
+      players
+    });
+  }
+  return teams;
+}
+
+async function espnBoxDetails(eventId) {
+  const data = await espn(`/summary?event=${encodeURIComponent(eventId)}`);
+  return { eventId, teams: parseBoxPlayers(data) };
+}
+
+let injuriesCache = { ts: 0, map: new Map() };
+async function nbaInjuries() {
+  if (Date.now() - injuriesCache.ts < 15 * 60 * 1000) return injuriesCache.map;
+  const map = new Map();
+  try {
+    const data = await espn("/injuries");
+    for (const team of data.injuries || []) {
+      for (const inj of team.injuries || []) {
+        const id = inj.athlete?.id;
+        if (id == null) continue;
+        map.set(String(id), {
+          status: inj.status || "Duda",
+          comment: inj.shortComment || inj.longComment || ""
+        });
+      }
+    }
+    injuriesCache = { ts: Date.now(), map };
+  } catch (_) {
+    injuriesCache = { ts: Date.now(), map: injuriesCache.map };
+  }
+  return injuriesCache.map;
+}
+
+function collectTeamPlayerLogs(details, games, teamId) {
+  const logs = new Map();
+  (details || []).forEach((d, i) => {
+    const team = (d.teams || []).find(t => String(t.teamId) === String(teamId));
+    if (!team) return;
+    const date = games[i]?.date || null;
+    for (const p of team.players || []) {
+      const key = String(p.id);
+      if (!logs.has(key)) {
+        logs.set(key, {
+          id: p.id,
+          name: p.name,
+          position: p.position,
+          teamId: String(teamId),
+          games: []
+        });
+      }
+      logs.get(key).games.push({ date, dnp: p.dnp, minutes: p.minutes, pts: p.pts, reb: p.reb, ast: p.ast });
+    }
+  });
+  return logs;
+}
+
+function buildPlayerLines(logs, opponent, league, injuries) {
+  const out = [];
+  const oppFactor = clampB(Number(opponent?.avgPA || 112) / Number(league?.avgPoints || 114), 0.92, 1.08);
+  for (const entry of logs.values()) {
+    const played = entry.games.filter(g => !g.dnp && (g.minutes == null || g.minutes > 0) &&
+      [g.pts, g.reb, g.ast].some(v => v != null));
+    if (played.length < 4) continue;
+    const recent = played.slice(-10);
+    const avgMin = recent.slice(-5).reduce((a, g) => a + (g.minutes || 0), 0) / Math.min(5, recent.length);
+    if (avgMin < 15) continue;
+
+    const pts = playerStatProjection({ stat: "PTS", games: recent.map(g => ({ value: g.pts })), factor: oppFactor, sdFloor: 5.5 });
+    const reb = playerStatProjection({ stat: "REB", games: recent.map(g => ({ value: g.reb })), sdFloor: 2.2 });
+    const ast = playerStatProjection({ stat: "AST", games: recent.map(g => ({ value: g.ast })), sdFloor: 1.8 });
+    if (pts.mean == null) continue;
+
+    const injury = injuries?.get(String(entry.id));
+    const status = injury?.status || null;
+    const available = !/out|suspend|injured reserve/i.test(status || "");
+    out.push({
+      id: entry.id,
+      name: entry.name,
+      position: entry.position,
+      teamId: entry.teamId,
+      status,
+      statusNote: injury?.comment || "",
+      available,
+      games: played.length,
+      minutes: round(avgMin, 1),
+      pts, reb, ast
+    });
+  }
+  return out.sort((a, b) => (b.pts.mean || 0) - (a.pts.mean || 0)).slice(0, 5);
+}
+
+/**
+ * Añade al resumen los props de jugador con mayor probabilidad. Se evita
+ * mostrar jugadores descartados por lesión y líneas demasiado bajas.
+ */
+function addPlayerHighlights(projection, players) {
+  const labels = { pts: "PTS", reb: "REB", ast: "AST" };
+  const minMean = { pts: 8, reb: 3, ast: 2 };
+  const props = [];
+  for (const side of ["home", "away"]) {
+    for (const p of players[side] || []) {
+      if (p.available === false) continue;
+      for (const key of ["pts", "reb", "ast"]) {
+        const s = p[key];
+        if (!s || s.over == null || s.line == null) continue;
+        if (Number(s.mean) < minMean[key]) continue;
+        const probability = Math.max(s.over, s.under) * 100;
+        if (probability < 62) continue;
+        const over = s.over >= s.under;
+        props.push({
+          group: "Jugador",
+          option: `${p.name} ${over ? "más" : "menos"} de ${s.line} ${labels[key]}`,
+          probability: round(probability, 1),
+          confidence: confidenceLabel(probability)
+        });
+      }
+    }
+  }
+  props.sort((a, b) => b.probability - a.probability);
+  const merged = [...(projection.highlights || []), ...props.slice(0, 3)];
+  projection.highlights = merged.sort((a, b) => b.probability - a.probability).slice(0, 5);
+}
+
 
 function avgOr(values, fallback) {
   const valid = values.filter(v => v != null && !isNaN(v));
@@ -899,10 +1063,14 @@ app.get("/api/nba/game-analysis", async (req, res) => {
     const priorFor = id => prior.filter(e => String(e.home?.id) === String(id) || String(e.away?.id) === String(id));
     const homePrior = priorFor(g.home.id);
     const awayPrior = priorFor(g.away.id);
-    const boxes = await Promise.all([
-      ...homePrior.slice(-5).map(e => espnBoxStats(e.id, g.home.id)),
-      ...awayPrior.slice(-5).map(e => espnBoxStats(e.id, g.away.id))
+    const homeRecent = homePrior.slice(-10);
+    const awayRecent = awayPrior.slice(-10);
+    const [homeDetails, awayDetails, injuries] = await Promise.all([
+      Promise.all(homeRecent.map(e => espnBoxDetails(e.id))),
+      Promise.all(awayRecent.map(e => espnBoxDetails(e.id))),
+      nbaInjuries()
     ]);
+    const boxes = [...homeDetails, ...awayDetails].flatMap(d => d.teams);
     const home = computeEspnTeamStats(g.home.id, homePrior, g.home.name, boxes, "home");
     const away = computeEspnTeamStats(g.away.id, awayPrior, g.away.name, boxes, "away");
     const league = nbaLeagueContext(prior);
@@ -910,15 +1078,21 @@ app.get("/api/nba/game-analysis", async (req, res) => {
     home.elo = ratings.get(String(g.home.id)) || 1500;
     away.elo = ratings.get(String(g.away.id)) || 1500;
     const projection = nbaProjection({ home, away, league, lines: {}, odds: {} });
+    const players = {
+      home: buildPlayerLines(collectTeamPlayerLogs(homeDetails, homeRecent, g.home.id), away, league, injuries),
+      away: buildPlayerLines(collectTeamPlayerLogs(awayDetails, awayRecent, g.away.id), home, league, injuries)
+    };
+    addPlayerHighlights(projection, players);
     const real = home.statsSource === "real" && away.statsSource === "real";
     res.json({
       game: { id: g.id, utcDate: g.date, status: g.state, competition: { name: "NBA", code: "NBA" }, homeTeam: g.home, awayTeam: g.away },
       home, away, league,
       projection,
+      players,
       estimated: {
         source: real ? "real" : "estimated",
         note: real
-          ? "Promedios reales de los últimos 5 juegos (ESPN). Puedes editarlos manualmente."
+          ? "Promedios reales de los últimos juegos (ESPN). Las líneas de jugadores usan sus últimos 10 partidos y el estado de lesiones de ESPN."
           : "Algunos stats no estaban disponibles y se usaron promedios NBA. Puedes editarlos manualmente.",
         home: { threePT: home.threePT, steals: home.steals, rebounds: home.rebounds, assists: home.assists },
         away: { threePT: away.threePT, steals: away.steals, rebounds: away.rebounds, assists: away.assists }
@@ -1289,6 +1463,155 @@ app.get("/api/backtest/nba", async (req, res) => {
     };
     s.metrics = aggregateEvaluations(evaluations);
     res.json({ line, summary: s, rows: rows.slice(-60).reverse() });
+  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
+});
+
+function summarizePlayerStat(stat, evaluations) {
+  const played = evaluations.filter(r => r.actual != null);
+  const dnp = evaluations.filter(r => r.actual == null);
+  if (!played.length) {
+    return { stat, n: 0, dnp: dnp.length, mae: null, bias: null, pickAcc: null, meanProb: null, brier: null, calibration: [], highConfidence: { n: 0, acc: null } };
+  }
+  const errors = played.map(r => r.predicted - r.actual);
+  const maeValue = errors.reduce((a, e) => a + Math.abs(e), 0) / errors.length;
+  const biasValue = errors.reduce((a, e) => a + e, 0) / errors.length;
+  const hits = played.filter(r => r.hit).length;
+  const brier = played.reduce((a, r) => a + (r.probOver - (r.overHit ? 1 : 0)) ** 2, 0) / played.length;
+  const high = played.filter(r => r.probOver >= 0.6 || r.probOver <= 0.4);
+  return {
+    stat,
+    n: played.length,
+    dnp: dnp.length,
+    mae: round(maeValue, 3),
+    bias: round(biasValue, 3),
+    pickAcc: round(hits / played.length * 100, 1),
+    meanProb: round(played.reduce((a, r) => a + r.probOver, 0) / played.length * 100, 1),
+    brier: round(brier, 4),
+    calibration: calibrationBins(played.map(r => ({ probability: r.probOver, outcome: r.overHit ? 1 : 0 })), 5),
+    highConfidence: {
+      n: high.length,
+      acc: high.length ? round(high.filter(r => r.hit).length / high.length * 100, 1) : null
+    }
+  };
+}
+
+app.get("/api/backtest/nba-players", async (req, res) => {
+  try {
+    const games = clampB(parseInt(req.query.games, 10) || 20, 8, 30);
+    const minGames = clampB(parseInt(req.query.minGames, 10) || 4, 3, 10);
+    const events = await espnEvents(1, 0);
+    const completed = events
+      .filter(e => e.completed && e.scoreHome != null && e.scoreAway != null)
+      .sort((a, b) => new Date(a.date) - new Date(b.date));
+    const sample = completed.slice(-games);
+    // Se cargan partidos anteriores extra para que cada jugador tenga historial
+    // suficiente antes de los juegos que se evalúan (sin fuga de datos).
+    const historyWindow = completed.slice(-(games + 45));
+    if (historyWindow.length < minGames + 1) {
+      return res.status(400).json({ error: "No hay suficientes juegos completos para verificar líneas de jugadores." });
+    }
+    const details = await Promise.all(historyWindow.map(e => espnBoxDetails(e.id)));
+    const leagueAvgPoints = completed.length
+      ? completed.reduce((a, e) => a + e.scoreHome + e.scoreAway, 0) / (completed.length * 2)
+      : 114;
+    const history = new Map();
+    const evaluations = { PTS: [], REB: [], AST: [] };
+    const availability = { projected: 0, played: 0, dnp: 0 };
+    const evalStart = Math.max(0, historyWindow.length - games);
+
+    historyWindow.forEach((g, index) => {
+      const detail = details[index];
+      const evaluating = index >= evalStart;
+      const sides = [
+        { teamId: String(g.home.id), opponentId: String(g.away.id) },
+        { teamId: String(g.away.id), opponentId: String(g.home.id) }
+      ];
+      for (const side of sides) {
+        const teamNow = (detail.teams || []).find(t => String(t.teamId) === side.teamId);
+        if (!teamNow) continue;
+        if (!history.has(side.teamId)) history.set(side.teamId, new Map());
+        const logs = history.get(side.teamId);
+
+        // Factor de rival: puntos que permite el oponente en sus últimos 10 juegos.
+        const oppPrior = completed
+          .filter(x => new Date(x.date) < new Date(g.date) &&
+            (String(x.home?.id) === side.opponentId || String(x.away?.id) === side.opponentId))
+          .slice(-10);
+        const oppAllowed = oppPrior.length
+          ? oppPrior.reduce((a, x) => a + (String(x.home?.id) === side.opponentId ? x.scoreAway : x.scoreHome), 0) / oppPrior.length
+          : leagueAvgPoints;
+        const oppFactor = clampB(oppAllowed / leagueAvgPoints, 0.92, 1.08);
+
+        // Proyección con el historial ANTERIOR a este juego (sin fuga de datos).
+        if (evaluating) {
+          for (const entry of logs.values()) {
+            const played = entry.games.filter(x => !x.dnp && (x.minutes == null || x.minutes > 0) &&
+              [x.pts, x.reb, x.ast].some(v => v != null));
+            if (played.length < minGames) continue;
+            const actual = (teamNow.players || []).find(p => String(p.id) === String(entry.id));
+            if (!actual) continue;
+            const recent = played.slice(-10);
+            const predictions = {
+              PTS: playerStatProjection({ stat: "PTS", games: recent.map(x => ({ value: x.pts })), factor: oppFactor, sdFloor: 5.5 }),
+              REB: playerStatProjection({ stat: "REB", games: recent.map(x => ({ value: x.reb })), sdFloor: 2.2 }),
+              AST: playerStatProjection({ stat: "AST", games: recent.map(x => ({ value: x.ast })), sdFloor: 1.8 })
+            };
+            availability.projected++;
+            if (actual.dnp) availability.dnp++; else availability.played++;
+            for (const [stat, pred] of Object.entries(predictions)) {
+              if (pred.mean == null || pred.line == null || pred.over == null) continue;
+              const actualValue = stat === "PTS" ? actual.pts : stat === "REB" ? actual.reb : actual.ast;
+              const hasValue = !actual.dnp && actualValue != null;
+              const overHit = hasValue ? actualValue > pred.line : null;
+              const pickOver = pred.over >= 0.5;
+              evaluations[stat].push({
+                date: g.date,
+                player: entry.name,
+                predicted: pred.mean,
+                line: pred.line,
+                probOver: pred.over,
+                actual: hasValue ? actualValue : null,
+                overHit,
+                hit: hasValue ? (pickOver === overHit) : null
+              });
+            }
+          }
+        }
+
+        // Después de evaluar, el juego actual pasa al historial.
+        for (const p of teamNow.players || []) {
+          const key = String(p.id);
+          if (!logs.has(key)) logs.set(key, { id: p.id, name: p.name, games: [] });
+          logs.get(key).games.push({
+            dnp: p.dnp,
+            minutes: p.minutes,
+            pts: p.pts,
+            reb: p.reb,
+            ast: p.ast
+          });
+        }
+      }
+    });
+
+    const stats = {
+      PTS: summarizePlayerStat("PTS", evaluations.PTS),
+      REB: summarizePlayerStat("REB", evaluations.REB),
+      AST: summarizePlayerStat("AST", evaluations.AST)
+    };
+    const sampleRows = (key) => evaluations[key]
+      .filter(r => r.actual != null)
+      .slice(-12)
+      .reverse();
+    res.json({
+      games: sample.length,
+      from: sample[0]?.date,
+      to: sample[sample.length - 1]?.date,
+      minGames,
+      stats,
+      availability,
+      samples: { PTS: sampleRows("PTS"), REB: sampleRows("REB"), AST: sampleRows("AST") },
+      note: "Cada línea se calcula solo con los partidos anteriores del jugador. La columna MAE mide el error promedio de la proyección; Brier y calibración miden si las probabilidades aciertan con la frecuencia que anuncian."
+    });
   } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
