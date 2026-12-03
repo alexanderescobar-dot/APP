@@ -218,6 +218,11 @@
     } else {
       addRealRow("Estadísticas reales", "Sin dato", "Sin dato", "-");
     }
+    if (window.ConfidenceThermometer && data.analysis && data.analysis.confidence) {
+      window.ConfidenceThermometer.show(data.analysis.confidence, {
+        title: sport === "nba" ? "NBA · Ganador" : "Fútbol · 1X2"
+      });
+    }
     el("bt-result-card").hidden = false;
   }
 
@@ -350,6 +355,16 @@
       addProb(box, "Juegos verificados", data.games, "");
       addProb(box, "Jugadores que jugaron", data.availability.played + "/" + data.availability.projected, "");
       addProb(box, "DNP detectados", data.availability.dnp, "");
+      var confBody = el("bt-players-confidence-rows"); confBody.innerHTML = "";
+      (data.confidenceBins || []).forEach(function(b){
+        var tr = document.createElement("tr");
+        addCell(tr, b.label);
+        addCell(tr, b.n);
+        addCell(tr, b.acc == null ? "-" : fmt(b.acc, 1) + "%");
+        addCell(tr, b.lift == null ? "-" : (b.lift > 0 ? "+" : "") + fmt(b.lift, 1) + " pp");
+        confBody.appendChild(tr);
+      });
+      el("bt-players-confidence-wrap").hidden = !(data.confidenceBins || []).some(function(b){ return b.n > 0; });
       var sbody = el("bt-players-samples"); sbody.innerHTML = "";
       var sampleCount = 0;
       order.forEach(function(key){
@@ -394,6 +409,58 @@
     }
   }
 
+  async function runConfidenceValidation(){
+    var sport = el("bt-sport").value;
+    var comp = sport === "nba" ? "NBA" : el("bt-competition").value;
+    if(!comp){ setStatus("bt-confidence-status", "Selecciona una competición.", true); return; }
+    var days = comp === "LIGAPRO" ? 120 : 60;
+    var url = sport === "nba"
+      ? "/api/backtest/nba?line=220.5"
+      : "/api/backtest/football?competition=" + encodeURIComponent(comp) + "&days=" + days;
+    setStatus("bt-confidence-status", "Validando bandas con partidos pasados...");
+    try {
+      var data = await fetchJson(url);
+      var s = data.summary || {};
+      var bins = s.confidenceBins || [];
+      var box = el("bt-confidence-summary"); box.innerHTML = "";
+      var cases = bins.reduce(function(a, b){ return a + (b.n || 0); }, 0);
+      var hits = bins.reduce(function(a, b){ return a + (b.hits || 0); }, 0);
+      addProb(box, "Casos con confianza", cases, "");
+      addProb(box, "Acierto global", cases ? fmt(hits / cases * 100, 1) : "-", cases ? "%" : "");
+      addProb(box, "Partidos evaluados", s.total != null ? s.total : "-", "");
+      box.hidden = false;
+
+      var body = el("bt-confidence-rows"); body.innerHTML = "";
+      bins.forEach(function(b){
+        var tr = document.createElement("tr");
+        addCell(tr, b.label);
+        addCell(tr, b.n);
+        addCell(tr, b.hits);
+        addCell(tr, b.acc == null ? "-" : fmt(b.acc, 1) + "%");
+        addCell(tr, b.lift == null ? "-" : (b.lift > 0 ? "+" : "") + fmt(b.lift, 1) + " pp");
+        addCell(tr, b.avgConfidence == null ? "-" : fmt(b.avgConfidence, 1));
+        body.appendChild(tr);
+      });
+      el("bt-confidence-wrap").hidden = false;
+      var usable = bins.filter(function(b){ return b.n >= 5; });
+      var monotonic = usable.every(function(b, i){
+        return i === 0 || b.acc == null || usable[i - 1].acc == null || b.acc >= usable[i - 1].acc - 5;
+      });
+      el("bt-confidence-note").textContent =
+        "Una banda superior debería acertar más que una inferior. " +
+        (usable.length < 2
+          ? "Hay pocos casos por banda; amplía el rango de días para una lectura más estable."
+          : monotonic
+            ? "En esta muestra las bandas altas rinden igual o mejor que las bajas."
+            : "En esta muestra hay una banda que no sigue el orden esperado; conviene tomar el termómetro con cautela.") +
+        " Diferencia vs media = puntos porcentuales sobre el acierto global.";
+      setStatus("bt-confidence-status", "Listo: " + cases + " casos evaluados en " + (s.total != null ? s.total : "-") + " partidos.");
+    } catch(e){
+      setStatus("bt-confidence-status", "Error: " + e.message, true);
+    }
+  }
+
+  el("bt-confidence-btn").addEventListener("click", runConfidenceValidation);
   el("bt-players-btn").addEventListener("click", runPlayerBacktest);
 
   var upcomingLoaded = false;
@@ -437,6 +504,14 @@
       '</span> <span class="at">@</span> <span class="team-home">' + homeName + '</span></div>' +
       '<div class="upcoming-date">' + dateText + '</div>';
     card.appendChild(head);
+
+    if (window.ConfidenceThermometer && g.confidence) {
+      var thermo = window.ConfidenceThermometer.inline(g.confidence, {
+        title: "Termómetro del juego",
+        note: "Promedio de las 3 líneas más probables de esta mesa, ajustado por jugadores disponibles."
+      });
+      if (thermo) card.appendChild(thermo);
+    }
 
     var wrap = document.createElement("div");
     wrap.className = "table-wrap";

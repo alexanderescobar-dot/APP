@@ -221,6 +221,9 @@
 
     var fav = homeWin>=awayWin ? a.name : b.name;
     renderHighlights(projection.highlights);
+    if (window.ConfidenceThermometer && projection.confidence) {
+      window.ConfidenceThermometer.show(projection.confidence, { title: "NBA · Ganador" });
+    }
     renderPlayers(currentPlayers);
     var warn = (projection.warnings || []).length ? " Avisos: " + projection.warnings.join(" ") : "";
     document.getElementById("nba-summary-text").textContent =

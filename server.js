@@ -15,6 +15,9 @@ import {
   playerStatProjection,
   calibrationBins,
   confidenceLabel,
+  confidenceScore,
+  confidenceBand,
+  confidenceBins,
   round
 } from "./engine.js";
 import { footballOddsFor } from "./odds.js";
@@ -428,6 +431,80 @@ function attachElo(team, ratings) {
   return { ...team, elo: Number.isFinite(rating) ? rating : 1500 };
 }
 
+/**
+ * Termómetro de confianza para el resultado 1X2. La señal validada es la
+ * probabilidad del pick; si el mercado y el modelo discrepan se aplica un
+ * ajuste pequeño para no sobrevalorar esa predicción.
+ */
+function footballConfidence(analysis, sample) {
+  const p = analysis.p1x2 || {};
+  const pick = p.home >= p.draw && p.home >= p.away ? "L" : p.draw >= p.away ? "E" : "V";
+  const probability = pick === "L" ? p.home : pick === "E" ? p.draw : p.away;
+  const pickName = pick === "L" ? analysis.names?.home : pick === "E" ? "Empate" : analysis.names?.away;
+  const model = analysis.modelP1x2 || {};
+  const modelPick = model.home >= model.draw && model.home >= model.away ? "L" : model.draw >= model.away ? "E" : "V";
+  const agreement = analysis.market?.blended ? pick === modelPick : null;
+  return {
+    ...confidenceScore(Number(probability) / 100, { agreement }),
+    pick,
+    pickName,
+    sample: Number(sample) || null,
+    agreement,
+    context: "Fútbol · 1X2"
+  };
+}
+
+function nbaConfidence(projection, homeName, awayName, sample) {
+  const homeWin = Number(projection?.probabilities?.homeWin) * 100;
+  if (!Number.isFinite(homeWin)) return { score: null, label: "Sin datos", probability: null, context: "NBA · Ganador" };
+  const pick = homeWin >= 50 ? "L" : "V";
+  const probability = pick === "L" ? homeWin : 100 - homeWin;
+  return {
+    ...confidenceScore(probability / 100),
+    pick,
+    pickName: pick === "L" ? homeName : awayName,
+    sample: Number(sample) || null,
+    agreement: null,
+    context: "NBA · Ganador"
+  };
+}
+
+/**
+ * Confianza de una tabla de jugadores: promedio de las 3 líneas con mayor
+ * probabilidad del juego, penalizado si hay jugadores no disponibles.
+ */
+function gameConfidence(players) {
+  const list = Array.isArray(players) ? players : [];
+  const available = list.filter(p => p.available !== false);
+  const values = [];
+  for (const p of available) {
+    for (const key of ["pts", "reb", "ast"]) {
+      const s = p[key];
+      if (!s || s.over == null || s.line == null) continue;
+      const under = s.under == null ? 1 - s.over : s.under;
+      const probability = Math.max(Number(s.over), Number(under));
+      if (Number.isFinite(probability)) values.push(probability);
+    }
+  }
+  values.sort((a, b) => b - a);
+  const top = values.slice(0, 3);
+  const avg = top.length ? top.reduce((a, b) => a + b, 0) / top.length : null;
+  const base = confidenceScore(avg);
+  const availability = list.length ? available.length / list.length : 1;
+  let score = base.score;
+  if (score != null) score = round(clampB(50 + (score - 50) * (0.75 + 0.25 * availability), 0, 100), 1);
+  return {
+    score,
+    label: confidenceBand(score),
+    probability: base.probability,
+    n: top.length,
+    availability: round(availability * 100, 1),
+    available: available.length,
+    total: list.length,
+    context: "NBA jugadores · mesa"
+  };
+}
+
 function buildFootballAnalysis(a, b, defaults, lines, context = {}) {
   const league = context.league || { avgHomeGoals: 1.45, avgAwayGoals: 1.15, drawRate: 0.26, eloHomeAdvantage: 60 };
   const home = applyCounts(a, defaults);
@@ -510,7 +587,13 @@ function buildFootballAnalysis(a, b, defaults, lines, context = {}) {
     likelyScore: projection.likelyScore,
     warnings: projection.warnings,
     projection,
-    names: { home: a.name, away: b.name }
+    names: { home: a.name, away: b.name },
+    confidence: footballConfidence({
+      p1x2,
+      modelP1x2,
+      market: { blended: projection.model.marketBlended },
+      names: { home: a.name, away: b.name }
+    }, Math.min(Number(a.played) || 0, Number(b.played) || 0) || null)
   };
 }
 
@@ -682,7 +765,13 @@ app.post("/api/calc/nba", (req, res) => {
       odds: body.odds || {},
       options: body.options || {}
     });
-    res.json({ projection });
+    projection.confidence = nbaConfidence(
+      projection,
+      home.name || "Local",
+      away.name || "Visitante",
+      Math.min(Number(home.played) || 0, Number(away.played) || 0) || null
+    );
+    res.json({ projection, confidence: projection.confidence });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -1227,15 +1316,17 @@ app.get("/api/nba/upcoming-players", async (req, res) => {
       const awayPlayers = buildPlayerLines(
         collectTeamPlayerLogs(awayDetails, awayRecent, g.away.id), home, league, injuries
       );
+      const players = [
+        ...homePlayers.map(p => ({ ...p, team: g.home.name, side: "home" })),
+        ...awayPlayers.map(p => ({ ...p, team: g.away.name, side: "away" }))
+      ];
       return {
         id: g.id,
         date: g.date,
         home: { id: g.home.id, name: g.home.name, logo: g.home.logo },
         away: { id: g.away.id, name: g.away.name, logo: g.away.logo },
-        players: [
-          ...homePlayers.map(p => ({ ...p, team: g.home.name, side: "home" })),
-          ...awayPlayers.map(p => ({ ...p, team: g.away.name, side: "away" }))
-        ]
+        confidence: gameConfidence(players),
+        players
       };
     });
     const payload = {
@@ -1630,6 +1721,9 @@ app.get("/api/backtest/football", async (req, res) => {
         score: `${hg}-${ag}`,
         pick, actual, hit1X2: pick === actual,
         pickModel, hit1X2Model: pickModel === actual,
+        confidence: analysis.confidence?.score ?? null,
+        confidenceLabel: analysis.confidence?.label ?? "Sin datos",
+        confidenceAgreement: analysis.confidence?.agreement ?? null,
         usedMarket: Boolean(marketOdds),
         probs: { L: Number(p.home.toFixed(1)), E: Number(p.draw.toFixed(1)), V: Number(p.away.toFixed(1)) },
         modelProbs: { L: Number(pm.home.toFixed(1)), E: Number(pm.draw.toFixed(1)), V: Number(pm.away.toFixed(1)) },
@@ -1661,7 +1755,8 @@ app.get("/api/backtest/football", async (req, res) => {
       hitBTTS: rows.filter(r => r.hitBTTS).length,
       accBTTS: hitPct(rows.filter(r => r.hitBTTS).length, rows.length),
       hitOU25: rows.filter(r => r.hitOU25).length,
-      accOU25: hitPct(rows.filter(r => r.hitOU25).length, rows.length)
+      accOU25: hitPct(rows.filter(r => r.hitOU25).length, rows.length),
+      confidenceBins: confidenceBins(rows.map(r => ({ confidence: r.confidence, hit: r.hit1X2 })))
     };
     s.metrics = aggregateEvaluations(evaluations);
     res.json({
@@ -1705,12 +1800,15 @@ app.get("/api/backtest/nba", async (req, res) => {
       const totalActual = g.scoreHome + g.scoreAway;
       const ouActual = totalActual >= line ? "OVER" : "UNDER";
       evaluations.push(evaluateNbaMatch(projection, { home: g.scoreHome, away: g.scoreAway, line }));
+      const confidence = nbaConfidence(projection, g.home.name, g.away.name, Math.min(hs.played || 0, as.played || 0));
       rows.push({
         date: g.date,
         match: `${g.home.name} vs ${g.away.name}`,
         score: `${g.scoreHome}-${g.scoreAway}`,
         pick, actual, hitWinner: pick === actual,
         winProb: Number(homeWin.toFixed(1)),
+        confidence: confidence.score,
+        confidenceLabel: confidence.label,
         expectedTotal: Number(projection.expected.total.toFixed(1)),
         totalActual,
         line,
@@ -1728,7 +1826,8 @@ app.get("/api/backtest/nba", async (req, res) => {
       hitWinner: rows.filter(r => r.hitWinner).length,
       accWinner: hitPct(rows.filter(r => r.hitWinner).length, rows.length),
       hitOU: rows.filter(r => r.hitOU).length,
-      accOU: hitPct(rows.filter(r => r.hitOU).length, rows.length)
+      accOU: hitPct(rows.filter(r => r.hitOU).length, rows.length),
+      confidenceBins: confidenceBins(rows.map(r => ({ confidence: r.confidence, hit: r.hitWinner })))
     };
     s.metrics = aggregateEvaluations(evaluations);
     res.json({ line, summary: s, rows: debug ? rows : rows.slice(-60).reverse() });
@@ -1757,6 +1856,7 @@ function summarizePlayerStat(stat, evaluations) {
     meanProb: round(played.reduce((a, r) => a + r.probOver, 0) / played.length * 100, 1),
     brier: round(brier, 4),
     calibration: calibrationBins(played.map(r => ({ probability: r.probOver, outcome: r.overHit ? 1 : 0 })), 5),
+    confidenceBins: confidenceBins(played.map(r => ({ confidence: r.pickProb * 100, hit: r.hit }))),
     highConfidence: {
       n: high.length,
       acc: high.length ? round(high.filter(r => r.hit).length / high.length * 100, 1) : null
@@ -1888,6 +1988,11 @@ app.get("/api/backtest/nba-players", async (req, res) => {
       to: sample[sample.length - 1]?.date,
       minGames,
       stats,
+      confidenceBins: confidenceBins(
+        ["PTS", "REB", "AST"].flatMap(key => evaluations[key]
+          .filter(r => r.actual != null)
+          .map(r => ({ confidence: r.pickProb * 100, hit: r.hit })))
+      ),
       availability,
       samples: { PTS: sampleRows("PTS"), REB: sampleRows("REB"), AST: sampleRows("AST") },
       samplesPerStat,

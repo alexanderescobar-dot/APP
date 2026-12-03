@@ -435,6 +435,73 @@ export function confidenceLabel(probability) {
 }
 
 /**
+ * Termómetro de confianza.
+ * La probabilidad calibrada del pick es la señal principal: en el backtesting
+ * los picks con probabilidad más alta aciertan con más frecuencia. El ajuste
+ * por desacuerdo con el mercado es deliberadamente pequeño para no romper esa
+ * calibración.
+ */
+export function confidenceBand(score) {
+  if (score == null || score === "") return "Sin datos";
+  const n = Number(score);
+  if (!Number.isFinite(n)) return "Sin datos";
+  if (n >= 65) return "Muy alta";
+  if (n >= 55) return "Alta";
+  if (n >= 45) return "Media";
+  return "Baja";
+}
+
+export function confidenceScore(probability, options = {}) {
+  if (probability == null || probability === "") {
+    return { score: null, label: "Sin datos", probability: null };
+  }
+  const p = Number(probability);
+  if (!Number.isFinite(p)) {
+    return { score: null, label: "Sin datos", probability: null };
+  }
+  let score = clamp(p, 0, 1) * 100;
+  if (options.agreement === false) score = 50 + (score - 50) * 0.88;
+  score = clamp(score, 0, 100);
+  return {
+    score: round(score, 1),
+    label: confidenceBand(score),
+    probability: round(clamp(p, 0, 1) * 100, 1)
+  };
+}
+
+/**
+ * Agrupa aciertos por bandas de confianza. Sirve para comprobar que la
+ * confianza anunciada se corresponde con la efectividad real.
+ */
+export function confidenceBins(rows, edges = [0, 45, 55, 65, 100]) {
+  const valid = (rows || []).filter(r =>
+    r.confidence != null && r.confidence !== "" &&
+    Number.isFinite(Number(r.confidence)) && r.hit != null);
+  const globalAcc = valid.length ? valid.filter(r => r.hit).length / valid.length : null;
+  return edges.slice(0, -1).map((from, i) => {
+    const to = edges[i + 1];
+    const bin = valid.filter(r => {
+      const s = Number(r.confidence);
+      return s >= from && (s < to || (to === 100 && s <= 100));
+    });
+    const hits = bin.filter(r => r.hit).length;
+    const acc = bin.length ? hits / bin.length : null;
+    return {
+      from,
+      to,
+      label: `${from}–${to === 100 ? "100" : to - 1}`,
+      n: bin.length,
+      hits,
+      acc: acc == null ? null : round(acc * 100, 1),
+      avgConfidence: bin.length
+        ? round(bin.reduce((a, r) => a + Number(r.confidence), 0) / bin.length, 1)
+        : null,
+      lift: acc == null || globalAcc == null ? null : round((acc - globalAcc) * 100, 1)
+    };
+  });
+}
+
+/**
  * Resume los mercados con mayor probabilidad evitando picks contradictorios:
  * se elige como máximo una opción por familia (resultado, goles, BTTS, etc.).
  */

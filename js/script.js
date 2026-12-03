@@ -243,6 +243,10 @@ function renderAnalysis(a, b, analysis, matchInfo) {
     : null;
   renderHighlights("highlights", analysis.highlights, likelyNote);
 
+  if (window.ConfidenceThermometer && analysis.confidence) {
+    window.ConfidenceThermometer.show(analysis.confidence, { title: "Fútbol · 1X2" });
+  }
+
   document.getElementById("summary-text").textContent = buildSummary(a, b, analysis, matchInfo);
   document.getElementById("results").hidden = false;
 }

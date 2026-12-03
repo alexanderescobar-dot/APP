@@ -272,6 +272,13 @@
         </div>
         <p class="hint">Cada fila muestra la línea y las dos probabilidades que se usaron antes del juego. <strong>Pick</strong> es el lado con mayor probabilidad: si Over ≥ 50% el pick es OVER; si no, UNDER. Compara ese pick con el valor real para ver si acertó.</p>
         <div id="bt-players-summary" class="probability" hidden></div>
+        <div class="table-wrap" id="bt-players-confidence-wrap" hidden>
+          <h3>Termómetro de las líneas</h3>
+          <table>
+            <thead><tr><th>Banda de confianza</th><th>Líneas</th><th>Acierto</th><th>Diferencia vs media</th></tr></thead>
+            <tbody id="bt-players-confidence-rows"></tbody>
+          </table>
+        </div>
         <div class="table-wrap" id="bt-players-table-wrap" hidden>
           <table>
             <thead><tr><th>Estadística</th><th>N</th><th>MAE</th><th>Sesgo</th><th>Acierto pick</th><th>Brier</th><th>Alta confianza</th><th>DNP</th></tr></thead>
@@ -297,6 +304,23 @@
         <div id="bt-upcoming-list"></div>
         <p id="bt-upcoming-note" class="hint"></p>
       </div>
+    </section>
+
+    <section class="card" id="bt-confidence-card">
+      <h2>Validación del termómetro de confianza</h2>
+      <p class="hint">Comprueba con partidos ya jugados si las bandas del termómetro aciertan lo que anuncian. Usa la competición y el deporte seleccionados arriba; en NBA evalúa el ganador del juego.</p>
+      <div class="actions">
+        <button type="button" id="bt-confidence-btn">Validar termómetro</button>
+        <span id="bt-confidence-status" class="status"></span>
+      </div>
+      <div id="bt-confidence-summary" class="probability" hidden></div>
+      <div class="table-wrap" id="bt-confidence-wrap" hidden>
+        <table>
+          <thead><tr><th>Banda</th><th>Casos</th><th>Aciertos</th><th>Tasa</th><th>Diferencia vs media</th><th>Confianza media</th></tr></thead>
+          <tbody id="bt-confidence-rows"></tbody>
+        </table>
+      </div>
+      <p class="hint" id="bt-confidence-note"></p>
     </section>
     </div>
 
@@ -330,6 +354,8 @@
     </section>
     </div>
   </main>
+  <aside id="confidence-side" class="confidence-side" aria-live="polite" hidden></aside>
+  <script src="js/confidence.js"></script>
   <script src="js/script.js"></script>
   <script src="js/nba.js"></script>
   <script src="js/modules.js"></script>
