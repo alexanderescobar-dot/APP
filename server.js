@@ -432,25 +432,59 @@ function attachElo(team, ratings) {
 }
 
 /**
- * Termómetro de confianza para el resultado 1X2. La señal validada es la
- * probabilidad del pick; si el mercado y el modelo discrepan se aplica un
- * ajuste pequeño para no sobrevalorar esa predicción.
+ * Termómetro de confianza para totales de goles. La señal principal es BTTS:
+ * en el backtesting fue la banda más estable y el usuario pidió simplificar a
+ * "ambos marcan" si hacía falta. Over/Under 2.5 queda como referencia en la
+ * mesa de mercados, pero no se usa para la aguja.
+ *
+ * No se incluyen tarjetas, tiros ni córners porque football-data.org no ofrece
+ * esos resultados en el backtesting y no se podrían validar.
  */
-function footballConfidence(analysis, sample) {
-  const p = analysis.p1x2 || {};
-  const pick = p.home >= p.draw && p.home >= p.away ? "L" : p.draw >= p.away ? "E" : "V";
-  const probability = pick === "L" ? p.home : pick === "E" ? p.draw : p.away;
-  const pickName = pick === "L" ? analysis.names?.home : pick === "E" ? "Empate" : analysis.names?.away;
-  const model = analysis.modelP1x2 || {};
-  const modelPick = model.home >= model.draw && model.home >= model.away ? "L" : model.draw >= model.away ? "E" : "V";
-  const agreement = analysis.market?.blended ? pick === modelPick : null;
+function footballTotalsAdvice(score) {
+  if (score == null) return null;
+  if (score >= 65) return "Usar como filtro principal";
+  if (score >= 55) return "Recomendable con stake moderado";
+  if (score >= 45) return "Usar con precaución";
+  return "Evitar como pick principal";
+}
+
+function footballTotalsCandidates(analysis) {
+  const g = analysis.goals || {};
+  const candidates = [];
+  const add = (pick, pickName, value) => {
+    const probability = Number(value);
+    if (Number.isFinite(probability)) candidates.push({ pick, pickName, probability });
+  };
+  add("BTTS_SI", "Ambos marcan: Sí", g.bttsYes);
+  add("BTTS_NO", "Ambos marcan: No", g.bttsNo);
+  add("OU25_OVER", "Más de 2.5 goles", g.over25);
+  add("OU25_UNDER", "Menos de 2.5 goles", g.under25);
+  return candidates;
+}
+
+function footballTotalsConfidence(analysis, sample) {
+  const g = analysis.goals || {};
+  const yes = Number(g.bttsYes);
+  const no = Number(g.bttsNo);
+  if (!Number.isFinite(yes) || !Number.isFinite(no)) {
+    return { score: null, label: "Sin datos", probability: null, context: "Fútbol · BTTS", candidates: [] };
+  }
+  const pick = yes >= no ? "BTTS_SI" : "BTTS_NO";
+  const probability = Math.max(yes, no);
+  const base = confidenceScore(probability / 100);
   return {
-    ...confidenceScore(Number(probability) / 100, { agreement }),
+    ...base,
     pick,
-    pickName,
+    pickName: pick === "BTTS_SI" ? "Ambos marcan: Sí" : "Ambos marcan: No",
     sample: Number(sample) || null,
-    agreement,
-    context: "Fútbol · 1X2"
+    agreement: null,
+    advice: footballTotalsAdvice(base.score),
+    context: "Fútbol · BTTS",
+    candidates: footballTotalsCandidates(analysis).map(c => ({
+      pick: c.pick,
+      pickName: c.pickName,
+      probability: round(c.probability, 1)
+    }))
   };
 }
 
@@ -588,12 +622,10 @@ function buildFootballAnalysis(a, b, defaults, lines, context = {}) {
     warnings: projection.warnings,
     projection,
     names: { home: a.name, away: b.name },
-    confidence: footballConfidence({
-      p1x2,
-      modelP1x2,
-      market: { blended: projection.model.marketBlended },
-      names: { home: a.name, away: b.name }
-    }, Math.min(Number(a.played) || 0, Number(b.played) || 0) || null)
+    confidence: footballTotalsConfidence(
+      { goals },
+      Math.min(Number(a.played) || 0, Number(b.played) || 0) || null
+    )
   };
 }
 
@@ -1714,6 +1746,12 @@ app.get("/api/backtest/football", async (req, res) => {
       const bttsActual = (hg >= 1 && ag >= 1) ? "SI" : "NO";
       const ouPred = g.over25 >= 50 ? "OVER" : "UNDER";
       const ouActual = (hg + ag) >= 3 ? "OVER" : "UNDER";
+      const totalsPick = analysis.confidence?.pick || null;
+      const hitTotals = totalsPick === "BTTS_SI" ? bttsActual === "SI"
+        : totalsPick === "BTTS_NO" ? bttsActual === "NO"
+        : totalsPick === "OU25_OVER" ? ouActual === "OVER"
+        : totalsPick === "OU25_UNDER" ? ouActual === "UNDER"
+        : null;
       evaluations.push(evaluateFootballMatch(analysis.projection, { home: hg, away: ag }));
       rows.push({
         date: m.utcDate,
@@ -1724,6 +1762,10 @@ app.get("/api/backtest/football", async (req, res) => {
         confidence: analysis.confidence?.score ?? null,
         confidenceLabel: analysis.confidence?.label ?? "Sin datos",
         confidenceAgreement: analysis.confidence?.agreement ?? null,
+        totalsPick,
+        totalsPickName: analysis.confidence?.pickName ?? null,
+        totalsProb: analysis.confidence?.probability ?? null,
+        hitTotals,
         usedMarket: Boolean(marketOdds),
         probs: { L: Number(p.home.toFixed(1)), E: Number(p.draw.toFixed(1)), V: Number(p.away.toFixed(1)) },
         modelProbs: { L: Number(pm.home.toFixed(1)), E: Number(pm.draw.toFixed(1)), V: Number(pm.away.toFixed(1)) },
@@ -1756,7 +1798,9 @@ app.get("/api/backtest/football", async (req, res) => {
       accBTTS: hitPct(rows.filter(r => r.hitBTTS).length, rows.length),
       hitOU25: rows.filter(r => r.hitOU25).length,
       accOU25: hitPct(rows.filter(r => r.hitOU25).length, rows.length),
-      confidenceBins: confidenceBins(rows.map(r => ({ confidence: r.confidence, hit: r.hit1X2 })))
+      hitTotals: rows.filter(r => r.hitTotals).length,
+      accTotals: hitPct(rows.filter(r => r.hitTotals).length, rows.length),
+      confidenceBins: confidenceBins(rows.map(r => ({ confidence: r.confidence, hit: r.hitTotals })))
     };
     s.metrics = aggregateEvaluations(evaluations);
     res.json({
@@ -1764,9 +1808,10 @@ app.get("/api/backtest/football", async (req, res) => {
       from: toDateStr(from),
       to: toDateStr(to),
       summary: s,
-      note: withOdds.length
-        ? `1X2 mezcla el modelo con cuotas justas de ${withOdds.length} partidos. La columna "modelo" es la estimación sin mercado.`
-        : "No se encontraron cuotas de mercado para este rango; el 1X2 es solo del modelo.",
+      note: (withOdds.length
+        ? `1X2 mezcla el modelo con cuotas justas de ${withOdds.length} partidos. La columna "modelo" es la estimación sin mercado. `
+        : "No se encontraron cuotas de mercado para este rango; el 1X2 es solo del modelo. ") +
+        "El termómetro evalúa el pick de ambos marcan (BTTS).",
       rows: debug ? rows : rows.slice(-60).reverse()
     });
   } catch (e) { res.status(e.status || 500).json({ error: e.message, details: e.details }); }

@@ -244,7 +244,10 @@ function renderAnalysis(a, b, analysis, matchInfo) {
   renderHighlights("highlights", analysis.highlights, likelyNote);
 
   if (window.ConfidenceThermometer && analysis.confidence) {
-    window.ConfidenceThermometer.show(analysis.confidence, { title: "Fútbol · 1X2" });
+    window.ConfidenceThermometer.show(analysis.confidence, {
+      title: "Fútbol · Ambos marcan",
+      note: "Mide la confianza del pick de BTTS (Sí/No). Úsalo como filtro, no como garantía."
+    });
   }
 
   document.getElementById("summary-text").textContent = buildSummary(a, b, analysis, matchInfo);

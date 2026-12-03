@@ -220,7 +220,10 @@
     }
     if (window.ConfidenceThermometer && data.analysis && data.analysis.confidence) {
       window.ConfidenceThermometer.show(data.analysis.confidence, {
-        title: sport === "nba" ? "NBA · Ganador" : "Fútbol · 1X2"
+        title: sport === "nba" ? "NBA · Ganador" : "Fútbol · Ambos marcan",
+        note: sport === "nba"
+          ? "Basado en la probabilidad calibrada del ganador. No es una garantía."
+          : "Mide la confianza del pick de BTTS (Sí/No). Úsalo como filtro, no como garantía."
       });
     }
     el("bt-result-card").hidden = false;
@@ -422,6 +425,9 @@
       var data = await fetchJson(url);
       var s = data.summary || {};
       var bins = s.confidenceBins || [];
+      var scope = sport === "nba"
+        ? "NBA: ganador del juego."
+        : "Fútbol: pick de ambos marcan (BTTS).";
       var box = el("bt-confidence-summary"); box.innerHTML = "";
       var cases = bins.reduce(function(a, b){ return a + (b.n || 0); }, 0);
       var hits = bins.reduce(function(a, b){ return a + (b.hits || 0); }, 0);
@@ -447,7 +453,7 @@
         return i === 0 || b.acc == null || usable[i - 1].acc == null || b.acc >= usable[i - 1].acc - 5;
       });
       el("bt-confidence-note").textContent =
-        "Una banda superior debería acertar más que una inferior. " +
+        scope + " Una banda superior debería acertar más que una inferior. " +
         (usable.length < 2
           ? "Hay pocos casos por banda; amplía el rango de días para una lectura más estable."
           : monotonic

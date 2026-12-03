@@ -38,7 +38,8 @@
       available: numOrNull(confidence.available),
       total: numOrNull(confidence.total),
       n: numOrNull(confidence.n),
-      context: confidence.context || null
+      context: confidence.context || null,
+      advice: confidence.advice || null
     };
   }
 
@@ -50,6 +51,7 @@
       rows.push(["Probabilidad del pick", fmt(c.probability, 1) + "%"]);
     }
     if(c.agreement != null) rows.push(["Acuerdo con el mercado", c.agreement ? "Sí" : "No"]);
+    if(c.advice) rows.push(["Recomendación", c.advice]);
     if(c.sample != null) rows.push(["Muestra", c.sample + " partidos"]);
     if(c.availability != null) rows.push(["Jugadores disponibles", fmt(c.availability, 0) + "% (" + c.available + "/" + c.total + ")"]);
     if(c.n != null) rows.push(["Líneas consideradas", c.n]);
