@@ -23,7 +23,6 @@
     <section class="card">
       <h2>Buscar partido</h2>
       <p class="hint">Selecciona una competición y busca por equipo. Los datos se obtienen desde football-data.org/API-Football a través de un servidor local seguro.</p>
-      <p id="af-quota-hint" class="hint" hidden></p>
       <div class="grid-2">
         <label>Competición
           <select id="competition-select"><option value="">Cargando competiciones...</option></select>
@@ -36,7 +35,6 @@
         <button type="button" id="load-matches-btn">Cargar partidos próximos</button>
         <span id="match-status" class="status"></span>
       </div>
-      <p id="matches-note" class="hint" hidden></p>
       <div id="matches-list" class="matches-list"></div>
       <div id="selected-match" class="selected-match" hidden></div>
     </section>

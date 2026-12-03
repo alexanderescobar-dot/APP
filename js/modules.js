@@ -42,26 +42,13 @@
     try {
       var data = await fetchJson("/api/competitions");
       sel.innerHTML = "";
-      var groups = [
-        { label: "football-data.org", items: (data.competitions || []).filter(function(c){ return c.source !== "af"; }) },
-        { label: "API-Football · plan Free (temporada 2024)", items: (data.competitions || []).filter(function(c){ return c.source === "af"; }) }
-      ];
-      groups.forEach(function(g){
-        if (!g.items.length) return;
-        var og = document.createElement("optgroup");
-        og.label = g.label;
-        g.items.forEach(function(c){
-          var opt = document.createElement("option");
-          opt.value = c.code || c.id;
-          var extra = c.area ? " (" + c.area + ")" : "";
-          if (c.source === "af" && c.season) extra += " · " + c.season;
-          opt.textContent = c.name + extra;
-          og.appendChild(opt);
-        });
-        sel.appendChild(og);
+      (data.competitions || []).forEach(function(c){
+        var opt = document.createElement("option");
+        opt.value = c.code || c.id;
+        opt.textContent = c.name + (c.area ? " (" + c.area + ")" : "");
+        sel.appendChild(opt);
       });
       if(!sel.options.length) sel.innerHTML = '<option value="">Sin competiciones</option>';
-      if (typeof updateAfQuotaHint === "function") updateAfQuotaHint(data.afQuota);
     } catch(e){
       setStatus("bt-status", "No se pudieron cargar competiciones: " + e.message, true);
     }
@@ -108,13 +95,9 @@
       el("bt-selected").hidden = true;
       el("bt-result-card").hidden = true;
       renderBtMatches();
-      if (data.warning) {
-        setStatus("bt-status", data.warning, true);
-      } else {
-        setStatus("bt-status", btMatches.length
-          ? ("Se cargaron " + btMatches.length + " partidos pasados." + (data.note ? " " + data.note : ""))
-          : (data.note || "No hay partidos en ese rango. Aumenta los días."));
-      }
+      setStatus("bt-status", btMatches.length
+        ? ("Se cargaron " + btMatches.length + " partidos pasados.")
+        : "No hay partidos en ese rango. Aumenta los días.");
     } catch(e){
       setStatus("bt-status", "Error: " + e.message, true);
     }

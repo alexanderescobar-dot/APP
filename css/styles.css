@@ -161,6 +161,4 @@ td.cell-miss { color: #fca5a5; font-weight: bold; }
 td.cell-unknown { color: #94a3b8; }
 td.pick-over { color: #86efac; font-weight: bold; }
 td.pick-under { color: #fcd34d; font-weight: bold; }
-.quota-ok { color: #86efac; }
-.quota-warn { color: #fca5a5; font-weight: bold; }
 #bt-players-samples-wrap .hint { margin: 0 0 8px; }
