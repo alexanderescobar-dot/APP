@@ -23,6 +23,7 @@
     <section class="card">
       <h2>Buscar partido</h2>
       <p class="hint">Selecciona una competición y busca por equipo. Los datos se obtienen desde football-data.org/API-Football a través de un servidor local seguro.</p>
+      <p id="af-quota-hint" class="hint" hidden></p>
       <div class="grid-2">
         <label>Competición
           <select id="competition-select"><option value="">Cargando competiciones...</option></select>
@@ -35,6 +36,7 @@
         <button type="button" id="load-matches-btn">Cargar partidos próximos</button>
         <span id="match-status" class="status"></span>
       </div>
+      <p id="matches-note" class="hint" hidden></p>
       <div id="matches-list" class="matches-list"></div>
       <div id="selected-match" class="selected-match" hidden></div>
     </section>
@@ -261,7 +263,7 @@
       <h2>Líneas de jugadores NBA</h2>
       <p class="hint">Verifica cómo se comportaron las proyecciones en partidos pasados o mira las líneas estimadas para los próximos juegos. Cada línea usa solo los partidos anteriores del jugador, sin fuga de datos.</p>
       <div class="subtabs" id="bt-players-tabs">
-        <button type="button" class="subtab active" data-view="history">Verificar últimos 20 juegos</button>
+        <button type="button" class="subtab active" data-view="history">Historial verificado</button>
         <button type="button" class="subtab" data-view="upcoming">Siguientes partidos</button>
       </div>
 
@@ -270,6 +272,7 @@
           <button type="button" id="bt-players-btn">Verificar últimos 20 juegos</button>
           <span id="bt-players-status" class="status"></span>
         </div>
+        <p class="hint">Cada fila muestra la línea y las dos probabilidades que se usaron antes del juego. <strong>Pick</strong> es el lado con mayor probabilidad: si Over ≥ 50% el pick es OVER; si no, UNDER. Compara ese pick con el valor real para ver si acertó.</p>
         <div id="bt-players-summary" class="probability" hidden></div>
         <div class="table-wrap" id="bt-players-table-wrap" hidden>
           <table>
@@ -278,8 +281,9 @@
           </table>
         </div>
         <div class="table-wrap" id="bt-players-samples-wrap" hidden>
+          <p id="bt-players-samples-note" class="hint"></p>
           <table>
-            <thead><tr><th>Fecha</th><th>Equipo</th><th>Stat</th><th>Jugador</th><th>Línea</th><th>Prob. over</th><th>Proyección</th><th>Real</th><th>Resultado</th></tr></thead>
+            <thead><tr><th>Fecha</th><th>Equipo</th><th>Stat</th><th>Jugador</th><th>Línea</th><th>Over</th><th>Under</th><th>Pick</th><th>Proyección</th><th>Real</th><th>Resultado</th></tr></thead>
             <tbody id="bt-players-samples"></tbody>
           </table>
         </div>
@@ -291,7 +295,7 @@
           <button type="button" id="bt-upcoming-btn">Actualizar proyecciones</button>
           <span id="bt-upcoming-status" class="status"></span>
         </div>
-        <p class="hint"><span class="prop-legend prop-strong">Verde</span> = las 3 líneas más probables del juego; <span class="prop-legend prop-mid">verde suave</span> = el resto con 55% o más. La línea es una estimación del motor, no una cuota de casa de apuestas.</p>
+        <p class="hint">Cada celda muestra <strong>línea · probabilidad y lado</strong> (por ejemplo <code>20.5 · U 51%</code> significa línea 20.5 y pick UNDER con 51% de probabilidad). <span class="prop-legend prop-strong">Verde</span> = las 3 líneas más probables del juego; <span class="prop-legend prop-mid">verde suave</span> = el resto con 55% o más. La línea es una estimación del motor, no una cuota de casa de apuestas.</p>
         <div id="bt-upcoming-list"></div>
         <p id="bt-upcoming-note" class="hint"></p>
       </div>

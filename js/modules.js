@@ -42,13 +42,26 @@
     try {
       var data = await fetchJson("/api/competitions");
       sel.innerHTML = "";
-      (data.competitions || []).forEach(function(c){
-        var opt = document.createElement("option");
-        opt.value = c.code || c.id;
-        opt.textContent = c.name + (c.area ? " (" + c.area + ")" : "");
-        sel.appendChild(opt);
+      var groups = [
+        { label: "football-data.org", items: (data.competitions || []).filter(function(c){ return c.source !== "af"; }) },
+        { label: "API-Football · plan Free (temporada 2024)", items: (data.competitions || []).filter(function(c){ return c.source === "af"; }) }
+      ];
+      groups.forEach(function(g){
+        if (!g.items.length) return;
+        var og = document.createElement("optgroup");
+        og.label = g.label;
+        g.items.forEach(function(c){
+          var opt = document.createElement("option");
+          opt.value = c.code || c.id;
+          var extra = c.area ? " (" + c.area + ")" : "";
+          if (c.source === "af" && c.season) extra += " · " + c.season;
+          opt.textContent = c.name + extra;
+          og.appendChild(opt);
+        });
+        sel.appendChild(og);
       });
       if(!sel.options.length) sel.innerHTML = '<option value="">Sin competiciones</option>';
+      if (typeof updateAfQuotaHint === "function") updateAfQuotaHint(data.afQuota);
     } catch(e){
       setStatus("bt-status", "No se pudieron cargar competiciones: " + e.message, true);
     }
@@ -95,9 +108,13 @@
       el("bt-selected").hidden = true;
       el("bt-result-card").hidden = true;
       renderBtMatches();
-      setStatus("bt-status", btMatches.length
-        ? ("Se cargaron " + btMatches.length + " partidos pasados.")
-        : "No hay partidos en ese rango. Aumenta los días.");
+      if (data.warning) {
+        setStatus("bt-status", data.warning, true);
+      } else {
+        setStatus("bt-status", btMatches.length
+          ? ("Se cargaron " + btMatches.length + " partidos pasados." + (data.note ? " " + data.note : ""))
+          : (data.note || "No hay partidos en ese rango. Aumenta los días."));
+      }
     } catch(e){
       setStatus("bt-status", "Error: " + e.message, true);
     }
@@ -328,7 +345,7 @@
   async function runPlayerBacktest(){
     setStatus("bt-players-status", "Verificando líneas de jugadores... puede tardar unos segundos.");
     try {
-      var data = await fetchJson("/api/backtest/nba-players?games=20");
+      var data = await fetchJson("/api/backtest/nba-players?games=20&samples=20");
       var order = ["PTS", "REB", "AST"];
       var rows = el("bt-players-rows"); rows.innerHTML = "";
       order.forEach(function(key){
@@ -351,8 +368,10 @@
       addProb(box, "Jugadores que jugaron", data.availability.played + "/" + data.availability.projected, "");
       addProb(box, "DNP detectados", data.availability.dnp, "");
       var sbody = el("bt-players-samples"); sbody.innerHTML = "";
+      var sampleCount = 0;
       order.forEach(function(key){
         (data.samples[key] || []).forEach(function(r){
+          sampleCount++;
           var tr = document.createElement("tr");
           tr.className = r.hit === true ? "hit-row" : r.hit === false ? "miss-row" : "unknown-row";
           var d = new Date(r.date);
@@ -362,14 +381,28 @@
           addCell(tr, r.player);
           addCell(tr, fmt(r.line, 1));
           addCell(tr, fmt(r.probOver * 100, 1) + "%");
+          addCell(tr, r.probUnder == null ? fmt((1 - r.probOver) * 100, 1) + "%" : fmt(r.probUnder * 100, 1) + "%");
+
+          var pickTd = document.createElement("td");
+          pickTd.textContent = r.pick || (r.probOver >= 0.5 ? "OVER" : "UNDER");
+          pickTd.className = (r.pick || (r.probOver >= 0.5 ? "OVER" : "UNDER")) === "OVER" ? "pick-over" : "pick-under";
+          tr.appendChild(pickTd);
+
           addCell(tr, fmt(r.predicted, 1));
-          addCell(tr, r.actual);
-          addCell(tr, r.hit === true ? "✔ cumplido" : r.hit === false ? "✘ fallado" : "— sin dato");
+          addCell(tr, r.actual == null ? "-" : fmt(r.actual, 0));
+
+          var resTd = document.createElement("td");
+          if (r.hit === true) { resTd.textContent = "✔ Acertó"; resTd.className = "cell-hit"; }
+          else if (r.hit === false) { resTd.textContent = "✘ Falló"; resTd.className = "cell-miss"; }
+          else { resTd.textContent = "— sin dato"; resTd.className = "cell-unknown"; }
+          tr.appendChild(resTd);
           sbody.appendChild(tr);
         });
       });
       el("bt-players-table-wrap").hidden = false;
       el("bt-players-samples-wrap").hidden = false;
+      var sNote = el("bt-players-samples-note");
+      if (sNote) sNote.textContent = "Mostrando " + sampleCount + " líneas (" + (data.samplesPerStat || 20) + " como máximo por estadística, las más recientes). ";
       box.hidden = false;
       el("bt-players-note").textContent = data.note || "";
       setStatus("bt-players-status", "Listo: " + totalN + " líneas evaluadas en " + data.games + " juegos.");
@@ -400,7 +433,7 @@
     var over = stat.over >= 0.5;
     var strength = Math.max(stat.over, stat.under) * 100;
     return {
-      text: fmt(stat.line, 1) + " · " + fmt(strength, 0) + "% " + (over ? "O" : "U"),
+      text: fmt(stat.line, 1) + " · " + (over ? "O" : "U") + " " + fmt(strength, 0) + "%",
       strength: strength,
       title: "Over " + fmt(stat.over * 100, 1) + "% · Under " + fmt(stat.under * 100, 1) + "%"
     };
@@ -415,8 +448,11 @@
     var dateText = isNaN(d)
       ? g.date
       : d.toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
-    head.textContent = dateText + " · " + (g.away && g.away.name ? g.away.name : "Visitante") +
-      " @ " + (g.home && g.home.name ? g.home.name : "Local");
+    var homeName = (g.home && g.home.name) ? g.home.name : "Local";
+    var awayName = (g.away && g.away.name) ? g.away.name : "Visitante";
+    head.innerHTML = '<div class="upcoming-teams"><span class="team-away">' + awayName +
+      '</span> <span class="at">@</span> <span class="team-home">' + homeName + '</span></div>' +
+      '<div class="upcoming-date">' + dateText + '</div>';
     card.appendChild(head);
 
     var wrap = document.createElement("div");
@@ -438,7 +474,7 @@
         var td = document.createElement("td");
         td.textContent = info.text;
         td.title = info.title;
-        if(p.available !== false && info.strength >= 55) colored.push({ td: td, strength: info.strength });
+        if(p.available !== false && info.strength >= 55) colored.push({ td: td, strength: info.strength, player: p.name || "-", stat: key.toUpperCase(), text: info.text, title: info.title });
         tr.appendChild(td);
       });
       tbody.appendChild(tr);
@@ -457,6 +493,23 @@
     table.appendChild(tbody);
     wrap.appendChild(table);
     card.appendChild(wrap);
+
+    if (colored.length) {
+      var picks = document.createElement("div");
+      picks.className = "upcoming-picks";
+      var label = document.createElement("span");
+      label.className = "upcoming-picks-label";
+      label.textContent = "Líneas más probables:";
+      picks.appendChild(label);
+      colored.slice().sort(function(a, b){ return b.strength - a.strength; }).slice(0, 3).forEach(function(c){
+        var chip = document.createElement("span");
+        chip.className = "pick-chip";
+        chip.textContent = c.player + " " + c.stat + " · " + c.text;
+        chip.title = c.title;
+        picks.appendChild(chip);
+      });
+      card.appendChild(picks);
+    }
     return card;
   }
 

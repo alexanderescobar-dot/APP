@@ -208,7 +208,7 @@ function renderAnalysis(a, b, analysis, matchInfo) {
   mb.innerHTML = "";
   (analysis.markets || []).forEach(function(m){
     var prob = (m.modelProbability != null ? "mezcla " : "") + fmt(m.probability,1) + "%";
-    if (m.modelProbability != null) prob += " · modelo " + fmt(m.modelProbability,1) + "%";
+    if (m.modelProbability != null) prob += " · modelo " + fmt(m.modelProbability,2) + "%";
     if (m.odds != null) prob += " · cuota " + fmt(m.odds,2);
     if (m.fairProbability != null) prob += " · justa " + fmt(m.fairProbability,1) + "%";
     if (m.ev != null) prob += " · EV modelo " + (m.ev > 0 ? "+" : "") + fmt(m.ev,1) + "%";
@@ -337,14 +337,44 @@ async function loadCompetitions() {
     var data = await fetchJson("/api/competitions");
     var sel = document.getElementById("competition-select");
     sel.innerHTML = '<option value="">Selecciona una competición</option>';
-    (data.competitions || []).forEach(function(c){
-      var opt = document.createElement("option");
-      opt.value = c.code || c.id;
-      opt.textContent = c.name + (c.area ? " (" + c.area + ")" : "");
-      sel.appendChild(opt);
+    var groups = [
+      { label: "football-data.org", items: (data.competitions || []).filter(function(c){ return c.source !== "af"; }) },
+      { label: "API-Football · plan Free (temporada 2024)", items: (data.competitions || []).filter(function(c){ return c.source === "af"; }) }
+    ];
+    groups.forEach(function(g){
+      if (!g.items.length) return;
+      var og = document.createElement("optgroup");
+      og.label = g.label;
+      g.items.forEach(function(c){
+        var opt = document.createElement("option");
+        opt.value = c.code || c.id;
+        var extra = c.area ? " (" + c.area + ")" : "";
+        if (c.source === "af" && c.season) extra += " · " + c.season;
+        opt.textContent = c.name + extra;
+        og.appendChild(opt);
+      });
+      sel.appendChild(og);
     });
+    updateAfQuotaHint(data.afQuota);
   } catch (e) {
     setStatus("No se pudieron cargar competiciones. " + e.message, true);
+  }
+}
+
+function updateAfQuotaHint(quota) {
+  var box = document.getElementById("af-quota-hint");
+  if (!box) return;
+  if (!quota) { box.textContent = ""; box.hidden = true; return; }
+  box.hidden = false;
+  if (quota.exhausted || quota.remaining === 0) {
+    box.textContent = "⚠ Cuota diaria de API-Football agotada (" + quota.used + "/" + quota.limit + "). Las ligas de API-Football volverán mañana; football-data.org y NBA siguen funcionando.";
+    box.className = "hint quota-warn";
+  } else if (quota.remaining != null) {
+    box.textContent = "API-Football: quedan " + quota.remaining + " de " + quota.limit + " solicitudes hoy. Las respuestas se guardan en caché para no gastar cuota.";
+    box.className = "hint quota-ok";
+  } else {
+    box.textContent = "API-Football: cuota diaria de " + quota.limit + " solicitudes. Las respuestas se guardan en caché.";
+    box.className = "hint quota-ok";
   }
 }
 
@@ -363,8 +393,11 @@ function renderMatches() {
     item.className = "match-item";
     var date = new Date(m.utcDate);
     var dateStr = isNaN(date) ? m.utcDate : date.toLocaleString();
+    var score = (m.score && m.score.home != null && m.score.away != null)
+      ? ' · <strong>' + m.score.home + " - " + m.score.away + '</strong>'
+      : "";
     item.innerHTML = '<div><div class="match-teams">' + m.homeTeam.name + ' (Local) vs ' + m.awayTeam.name + ' (Visitante)</div>' +
-      '<div class="match-meta">' + dateStr + ' · ' + (m.competition?.name || "") + '</div></div>' +
+      '<div class="match-meta">' + dateStr + ' · ' + (m.competition?.name || "") + score + '</div></div>' +
       '<button type="button" class="secondary" data-id="' + m.id + '">Analizar</button>';
     item.querySelector("button").addEventListener("click", function(){ selectMatch(m.id); });
     list.appendChild(item);
@@ -381,7 +414,17 @@ async function loadMatches() {
     selectedMatch = null;
     document.getElementById("selected-match").hidden = true;
     renderMatches();
-    setStatus(currentMatches.length ? ("Se cargaron " + currentMatches.length + " partidos.") : "No se encontraron partidos próximos en ese rango.");
+    if (data.warning) {
+      setStatus(data.warning, true);
+    } else if (data.mode === "recent") {
+      setStatus("Sin partidos próximos en la temporada " + (data.season || "") + ". Se muestran los últimos partidos jugados de esa temporada para poder analizarlos.");
+    } else {
+      setStatus(currentMatches.length ? ("Se cargaron " + currentMatches.length + " partidos.") : "No se encontraron partidos próximos en ese rango.");
+    }
+    if (data.note) {
+      var note = document.getElementById("matches-note");
+      if (note) { note.textContent = data.note; note.hidden = false; }
+    }
   } catch (e) { setStatus("Error cargando partidos: " + e.message, true); }
 }
 

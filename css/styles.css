@@ -143,3 +143,24 @@ td.prop-mid {
 .upcoming-game .table-wrap { margin-bottom: 0; }
 .upcoming-head { font-size: 0.95rem; color: #dbeafe; margin-bottom: 8px; }
 #bt-players-upcoming .hint:first-of-type { margin-top: 0; }
+
+/* Comparación clara de picks y resultados */
+.upcoming-teams { font-size: 1rem; font-weight: bold; }
+.upcoming-teams .team-home { color: #bbf7d0; }
+.upcoming-teams .team-away { color: #bfdbfe; }
+.upcoming-teams .at { color: var(--muted); font-weight: normal; padding: 0 4px; }
+.upcoming-date { font-size: 0.82rem; color: var(--muted); margin-top: 2px; }
+.upcoming-picks { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 10px; }
+.upcoming-picks-label { font-size: 0.78rem; color: var(--muted); }
+.pick-chip {
+  font-size: 0.78rem; padding: 3px 8px; border-radius: 999px;
+  background: rgba(34,197,94,0.14); color: #bbf7d0; border: 1px solid rgba(34,197,94,0.35);
+}
+td.cell-hit { color: #86efac; font-weight: bold; }
+td.cell-miss { color: #fca5a5; font-weight: bold; }
+td.cell-unknown { color: #94a3b8; }
+td.pick-over { color: #86efac; font-weight: bold; }
+td.pick-under { color: #fcd34d; font-weight: bold; }
+.quota-ok { color: #86efac; }
+.quota-warn { color: #fca5a5; font-weight: bold; }
+#bt-players-samples-wrap .hint { margin: 0 0 8px; }

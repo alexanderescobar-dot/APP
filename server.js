@@ -1,6 +1,8 @@
 ﻿import express from "express";
 import dotenv from "dotenv";
 import path from "path";
+import fs from "fs";
+import crypto from "crypto";
 import { fileURLToPath } from "url";
 import {
   footballProjection,
@@ -30,10 +32,151 @@ const AF_KEY = process.env.API_FOOTBALL_KEY;
 const FD_BASE = "https://api.football-data.org/v4";
 const AF_BASE = "https://v3.football.api-sports.io";
 const AF_LIGAPRO_ID = 242;
-const AF_LIGAPRO_SEASON = Number(process.env.API_FOOTBALL_SEASON) || 2024;
+const AF_SEASON = Number(process.env.API_FOOTBALL_SEASON) || 2024;
+const AF_LIGAPRO_SEASON = AF_SEASON;
 
 const cache = new Map();
 const CACHE_TTL_MS = 5 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Registro de competiciones servidas por API-Football.
+ * El plan Free solo permite temporadas 2022-2024, por eso cada liga declara
+ * su temporada. Se puede ampliar o sobreescribir desde .env con
+ * API_FOOTBALL_LEAGUES='[{"code":"LIGAMX","id":262,"name":"Liga MX","area":"Mexico","season":2024}]'
+ * sin tocar el código.
+ */
+const AF_LEAGUE_DEFAULTS = {
+  LIGAPRO:  { id: AF_LIGAPRO_ID, name: "LigaPro Serie A", area: "Ecuador", season: AF_SEASON },
+  LIGAMX:   { id: 262,  name: "Liga MX", area: "Mexico", season: AF_SEASON },
+  MLS:      { id: 253,  name: "Major League Soccer", area: "USA", season: AF_SEASON },
+  ARG:      { id: 128,  name: "Liga Profesional Argentina", area: "Argentina", season: AF_SEASON },
+  BRA:      { id: 71,   name: "Brasileirão Serie A", area: "Brasil", season: AF_SEASON },
+  CHI:      { id: 265,  name: "Primera División de Chile", area: "Chile", season: AF_SEASON },
+  COL:      { id: 239,  name: "Liga BetPlay (Colombia)", area: "Colombia", season: AF_SEASON },
+  PER:      { id: 281,  name: "Liga 1 Perú", area: "Perú", season: AF_SEASON },
+  URU:      { id: 268,  name: "Primera División de Uruguay", area: "Uruguay", season: AF_SEASON },
+  PAR:      { id: 250,  name: "Primera División de Paraguay", area: "Paraguay", season: AF_SEASON },
+  SAUDI:    { id: 307,  name: "Saudi Pro League", area: "Arabia Saudita", season: AF_SEASON },
+  J1:       { id: 98,   name: "J1 League (Japón)", area: "Japón", season: AF_SEASON },
+  KLEAGUE:  { id: 292,  name: "K League 1 (Corea)", area: "Corea del Sur", season: AF_SEASON },
+  ALEAGUE:  { id: 188,  name: "A-League (Australia)", area: "Australia", season: AF_SEASON },
+  TUR:      { id: 203,  name: "Süper Lig (Turquía)", area: "Turquía", season: AF_SEASON },
+  BEL:      { id: 144,  name: "Jupiler Pro League (Bélgica)", area: "Bélgica", season: AF_SEASON },
+  SCO:      { id: 179,  name: "Scottish Premiership", area: "Escocia", season: AF_SEASON },
+  AUT:      { id: 218,  name: "Bundesliga (Austria)", area: "Austria", season: AF_SEASON },
+  SUI:      { id: 207,  name: "Super League (Suiza)", area: "Suiza", season: AF_SEASON },
+  DEN:      { id: 119,  name: "Superliga (Dinamarca)", area: "Dinamarca", season: AF_SEASON },
+  NOR:      { id: 103,  name: "Eliteserien (Noruega)", area: "Noruega", season: AF_SEASON },
+  SWE:      { id: 113,  name: "Allsvenskan (Suecia)", area: "Suecia", season: AF_SEASON },
+  POL:      { id: 106,  name: "Ekstraklasa (Polonia)", area: "Polonia", season: AF_SEASON },
+  CZE:      { id: 345,  name: "Czech Liga (Rep. Checa)", area: "República Checa", season: AF_SEASON },
+  CRO:      { id: 210,  name: "HNL (Croacia)", area: "Croacia", season: AF_SEASON },
+  SRB:      { id: 286,  name: "Super Liga (Serbia)", area: "Serbia", season: AF_SEASON },
+  ROU:      { id: 283,  name: "Liga I (Rumania)", area: "Rumania", season: AF_SEASON },
+  GRE:      { id: 197,  name: "Super League 1 (Grecia)", area: "Grecia", season: AF_SEASON },
+  EGY:      { id: 233,  name: "Premier League (Egipto)", area: "Egipto", season: AF_SEASON },
+  MAR:      { id: 200,  name: "Botola Pro (Marruecos)", area: "Marruecos", season: AF_SEASON },
+  RSA:      { id: 288,  name: "Premier Soccer League (Sudáfrica)", area: "Sudáfrica", season: AF_SEASON },
+  CHN:      { id: 169,  name: "Super League (China)", area: "China", season: AF_SEASON },
+  IND:      { id: 323,  name: "Indian Super League", area: "India", season: AF_SEASON },
+  IDN:      { id: 274,  name: "Liga 1 (Indonesia)", area: "Indonesia", season: AF_SEASON },
+  THA:      { id: 296,  name: "Thai League 1", area: "Tailandia", season: AF_SEASON },
+  VIE:      { id: 340,  name: "V.League 1 (Vietnam)", area: "Vietnam", season: AF_SEASON },
+  UAE:      { id: 301,  name: "UAE Pro League", area: "Emiratos Árabes", season: AF_SEASON },
+  QAT:      { id: 305,  name: "Qatar Stars League", area: "Catar", season: AF_SEASON }
+};
+function buildAfLeagues() {
+  const out = {};
+  for (const [code, base] of Object.entries(AF_LEAGUE_DEFAULTS)) {
+    out[code] = { code, ...base };
+  }
+  const raw = process.env.API_FOOTBALL_LEAGUES;
+  if (raw) {
+    try {
+      const extra = JSON.parse(raw);
+      if (Array.isArray(extra)) {
+        for (const item of extra) {
+          if (!item || !item.code || !item.id) continue;
+          out[String(item.code)] = {
+            code: String(item.code),
+            id: Number(item.id),
+            name: item.name || String(item.code),
+            area: item.area || "",
+            season: Number(item.season) || AF_SEASON
+          };
+        }
+      }
+    } catch (_) { /* configuración inválida: se usa el registro por defecto */ }
+  }
+  return out;
+}
+const AF_LEAGUES = buildAfLeagues();
+function getAfLeague(code) { return AF_LEAGUES[code] || null; }
+
+const DATA_DIR = path.join(__dirname, "data");
+const AF_CACHE_DIR = path.join(DATA_DIR, "af-cache");
+const AF_QUOTA_FILE = path.join(DATA_DIR, "af-quota.json");
+try { fs.mkdirSync(AF_CACHE_DIR, { recursive: true }); } catch (_) { /* sin permisos de escritura */ }
+
+function todayKey() { return new Date().toISOString().slice(0, 10); }
+function loadAfQuota() {
+  try {
+    const raw = fs.readFileSync(AF_QUOTA_FILE, "utf8").replace(/^\uFEFF/, "");
+    const saved = JSON.parse(raw);
+    if (saved && saved.date === todayKey()) return saved;
+  } catch (_) { /* sin archivo previo */ }
+  return { date: todayKey(), used: 0, limit: 100, remaining: null, exhausted: false, updatedAt: null };
+}
+let afQuota = loadAfQuota();
+function saveAfQuota() {
+  try { fs.writeFileSync(AF_QUOTA_FILE, JSON.stringify(afQuota, null, 2)); } catch (_) { /* solo lectura */ }
+}
+function syncAfQuotaDay() {
+  if (afQuota.date !== todayKey()) {
+    afQuota = { date: todayKey(), used: 0, limit: afQuota.limit || 100, remaining: null, exhausted: false, updatedAt: null };
+    saveAfQuota();
+  }
+}
+function afQuotaSnapshot() {
+  syncAfQuotaDay();
+  return {
+    date: afQuota.date, used: afQuota.used, limit: afQuota.limit,
+    remaining: afQuota.remaining, exhausted: afQuota.exhausted, updatedAt: afQuota.updatedAt
+  };
+}
+function afQuotaError(message) {
+  const err = new Error(message || "Cuota diaria de API-Football agotada. El resto de la aplicación sigue funcionando; vuelve a intentar mañana.");
+  err.code = "AF_QUOTA";
+  err.status = 503;
+  err.quota = afQuotaSnapshot();
+  return err;
+}
+function isAfQuotaError(e) { return Boolean(e && e.code === "AF_QUOTA"); }
+
+function afCacheTtl(pathname) {
+  if (/^\/fixtures\?id=/.test(pathname)) return 3 * DAY_MS;
+  if (/^\/fixtures\?/.test(pathname) && /season=/.test(pathname) && !/(from|to)=/.test(pathname)) return 7 * DAY_MS;
+  if (/^\/fixtures\?/.test(pathname)) return 12 * 60 * 60 * 1000;
+  if (/^\/status/.test(pathname)) return 10 * 60 * 1000;
+  return 60 * 60 * 1000;
+}
+function afCachePath(pathname) {
+  const hash = crypto.createHash("sha1").update(pathname).digest("hex");
+  return path.join(AF_CACHE_DIR, `${hash}.json`);
+}
+function readAfDiskCache(pathname) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(afCachePath(pathname), "utf8"));
+    if (raw && raw.expires > Date.now()) return raw.data;
+  } catch (_) { /* sin caché en disco */ }
+  return null;
+}
+function writeAfDiskCache(pathname, data, ttl) {
+  try {
+    fs.writeFileSync(afCachePath(pathname), JSON.stringify({ savedAt: Date.now(), expires: Date.now() + ttl, data }));
+  } catch (_) { /* sin permisos de escritura */ }
+}
 
 const COMP_DEFAULTS = {
   PL:  { shots: 13.5, corners: 5.2, yellow: 1.8, red: 0.08 },
@@ -61,32 +204,116 @@ function getCache(key) {
 }
 function setCache(key, value) { cache.set(key, { value, expires: Date.now() + CACHE_TTL_MS }); }
 
+const FD_RETRY_STATUS = new Set([429, 500, 502, 503, 504]);
+
+function wait(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
 async function fd(pathname) {
   const key = `fd:${pathname}`;
   const cached = getCache(key);
   if (cached) return cached;
-  const res = await fetch(`${FD_BASE}${pathname}`, { headers: { "X-Auth-Token": TOKEN } });
-  const text = await res.text();
-  let data; try { data = JSON.parse(text); } catch { data = { raw: text }; }
-  if (!res.ok) { const err = new Error(data.message || data.error || `football-data.org ${res.status}`); err.status = res.status; err.details = data; throw err; }
-  setCache(key, data);
-  return data;
+  let lastError = null;
+  // Un fallo transitorio de football-data.org no debe cambiar el resultado de
+  // un backtesting: sin reintento, el contexto de temporada se perdía y la
+  // muestra se reducía en silencio. Se reintenta solo lo que puede mejorar.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const res = await fetch(`${FD_BASE}${pathname}`, { headers: { "X-Auth-Token": TOKEN } });
+      const text = await res.text();
+      let data; try { data = JSON.parse(text); } catch { data = { raw: text }; }
+      if (!res.ok) {
+        const err = new Error(data.message || data.error || `football-data.org ${res.status}`);
+        err.status = res.status;
+        err.details = data;
+        if (!FD_RETRY_STATUS.has(res.status)) throw err;
+        lastError = err;
+      } else {
+        setCache(key, data);
+        return data;
+      }
+    } catch (e) {
+      lastError = e;
+      if (e.status && !FD_RETRY_STATUS.has(e.status)) throw e;
+    }
+    if (attempt < 2) await wait(700 * (attempt + 1));
+  }
+  throw lastError || new Error("football-data.org no respondió");
 }
+
+const afInflight = new Map();
 
 async function af(pathname) {
   const key = `af:${pathname}`;
+  syncAfQuotaDay();
   const cached = getCache(key);
   if (cached) return cached;
-  const res = await fetch(`${AF_BASE}${pathname}`, { headers: { "x-apisports-key": AF_KEY } });
-  const text = await res.text();
-  let data; try { data = JSON.parse(text); } catch { data = { raw: text }; }
-  if (!res.ok) { const err = new Error(data.message || `api-football ${res.status}`); err.status = res.status; err.details = data; throw err; }
-  if (data.errors && (Array.isArray(data.errors) ? data.errors.length : Object.keys(data.errors).length)) {
-    const msg = typeof data.errors === "object" && !Array.isArray(data.errors) ? Object.values(data.errors).join("; ") : JSON.stringify(data.errors);
-    const err = new Error(msg || "Error API-Football"); err.status = 502; err.details = data.errors; throw err;
+  const disk = readAfDiskCache(pathname);
+  if (disk) {
+    const ttl = Math.min(afCacheTtl(pathname), CACHE_TTL_MS);
+    cache.set(key, { value: disk, expires: Date.now() + ttl });
+    return disk;
   }
-  setCache(key, data);
-  return data;
+  if (afInflight.has(key)) return afInflight.get(key);
+  // Cortacircuitos: si la cuota diaria ya se agotó, no se vuelve a llamar a la
+  // API. Las competiciones de football-data.org y NBA no se ven afectadas.
+  if (afQuota.exhausted || (afQuota.remaining != null && afQuota.remaining <= 0)) {
+    afQuota.exhausted = true;
+    saveAfQuota();
+    throw afQuotaError();
+  }
+
+  const request = (async () => {
+    const res = await fetch(`${AF_BASE}${pathname}`, { headers: { "x-apisports-key": AF_KEY } });
+    const text = await res.text();
+    let data; try { data = JSON.parse(text); } catch { data = { raw: text }; }
+
+    const remainingHeader = Number(res.headers.get("x-ratelimit-requests-remaining"));
+    const limitHeader = Number(res.headers.get("x-ratelimit-requests-limit"));
+    if (Number.isFinite(limitHeader) && limitHeader > 0) afQuota.limit = limitHeader;
+    if (Number.isFinite(remainingHeader) && res.headers.get("x-ratelimit-requests-remaining") != null) {
+      afQuota.remaining = remainingHeader;
+      afQuota.used = Math.max(0, afQuota.limit - remainingHeader);
+      afQuota.exhausted = remainingHeader <= 0;
+    } else {
+      afQuota.used += 1;
+    }
+    afQuota.updatedAt = new Date().toISOString();
+    saveAfQuota();
+
+    if (!res.ok) {
+      const err = new Error(data.message || `api-football ${res.status}`);
+      err.status = res.status;
+      err.details = data;
+      throw err;
+    }
+    if (data.errors && (Array.isArray(data.errors) ? data.errors.length : Object.keys(data.errors).length)) {
+      const msg = typeof data.errors === "object" && !Array.isArray(data.errors)
+        ? Object.values(data.errors).join("; ")
+        : JSON.stringify(data.errors);
+      if (/request|limit|quota|rate|too many/i.test(msg)) {
+        afQuota.exhausted = true;
+        saveAfQuota();
+        throw afQuotaError(msg || undefined);
+      }
+      const err = new Error(msg || "Error API-Football");
+      err.status = 502;
+      err.details = data.errors;
+      throw err;
+    }
+    const ttl = afCacheTtl(pathname);
+    cache.set(key, { value: data, expires: Date.now() + Math.min(ttl, CACHE_TTL_MS) });
+    writeAfDiskCache(pathname, data, ttl);
+    return data;
+  })();
+
+  afInflight.set(key, request);
+  try { return await request; } finally { afInflight.delete(key); }
+}
+
+async function afSeasonFixtures(league) {
+  return af(`/fixtures?league=${league.id}&season=${league.season}`);
 }
 
 app.use(express.static(__dirname));
@@ -106,8 +333,14 @@ app.get("/api/health", (req, res) => {
     hasAFKey: !!AF_KEY && AF_KEY !== "PEGA_AQUI_TU_KEY",
     hasOpenAI,
     hasGemini,
-    aiProvider: hasGemini ? "gemini" : hasOpenAI ? "openai" : null
+    aiProvider: hasGemini ? "gemini" : hasOpenAI ? "openai" : null,
+    afQuota: afQuotaSnapshot(),
+    afLeagues: Object.values(AF_LEAGUES).map(l => ({ code: l.code, name: l.name, area: l.area, season: l.season }))
   });
+});
+
+app.get("/api/af/quota", (req, res) => {
+  res.json({ quota: afQuotaSnapshot(), leagues: Object.values(AF_LEAGUES).map(l => ({ code: l.code, name: l.name, area: l.area, season: l.season })) });
 });
 
 function ensureFD(res) {
@@ -115,14 +348,16 @@ function ensureFD(res) {
   return true;
 }
 function ensureAF(res) {
-  if (!AF_KEY || AF_KEY === "PEGA_AQUI_TU_KEY") { res.status(500).json({ error: "Falta API_FOOTBALL_KEY en .env para LigaPro" }); return false; }
+  if (!AF_KEY || AF_KEY === "PEGA_AQUI_TU_KEY") { res.status(500).json({ error: "Falta API_FOOTBALL_KEY en .env para las ligas de API-Football" }); return false; }
   return true;
 }
 
 app.get("/api/competitions", async (req, res) => {
-  try {
-    const result = [];
-    if (TOKEN && TOKEN !== "PEGA_AQUI_TU_TOKEN") {
+  const result = [];
+  // football-data.org y API-Football se resuelven por separado: un fallo en una
+  // fuente no debe ocultar las competiciones de la otra.
+  if (TOKEN && TOKEN !== "PEGA_AQUI_TU_TOKEN") {
+    try {
       const data = await fd("/competitions");
       const allowed = new Set(["TIER_ONE"]);
       for (const c of (data.competitions || [])) {
@@ -130,12 +365,22 @@ app.get("/api/competitions", async (req, res) => {
           result.push({ id: String(c.code || c.id), name: c.name, code: c.code, area: c.area?.name, emblem: c.emblem, source: "fd" });
         }
       }
+    } catch (_) { /* se mantienen las competiciones de API-Football */ }
+  }
+  if (AF_KEY && AF_KEY !== "PEGA_AQUI_TU_KEY") {
+    for (const league of Object.values(AF_LEAGUES)) {
+      result.push({
+        id: league.code,
+        code: league.code,
+        name: league.name,
+        area: league.area,
+        emblem: null,
+        source: "af",
+        season: league.season
+      });
     }
-    if (AF_KEY && AF_KEY !== "PEGA_AQUI_TU_KEY") {
-      result.push({ id: "LIGAPRO", name: "LigaPro Serie A", code: "LIGAPRO", area: "Ecuador", emblem: null, source: "af" });
-    }
-    res.json({ competitions: result });
-  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
+  }
+  res.json({ competitions: result, afQuota: afQuotaSnapshot() });
 });
 
 function toDateStr(d) { return d.toISOString().slice(0,10); }
@@ -166,6 +411,55 @@ app.get("/api/matches", async (req, res) => {
           awayTeam: { id: f.teams?.away?.id, name: f.teams?.away?.name, shortName: f.teams?.away?.name, crest: f.teams?.away?.logo }
         }));
       return res.json({ matches });
+    }
+
+    const afLeague = getAfLeague(competition);
+    if (afLeague) {
+      if (!ensureAF(res)) return;
+      try {
+        const data = await afSeasonFixtures(afLeague);
+        const fixtures = (data.response || []).filter(f => f.fixture?.id != null);
+        const wanted = new Set(["NS", "TBD", "1H", "2H", "HT", "ET", "P", "LIVE", "FT", "AET", "PEN"]);
+        let mode = "scheduled";
+        let list = status === "SCHEDULED"
+          ? fixtures.filter(f => ["NS", "TBD"].includes(f.fixture?.status?.short) && new Date(f.fixture.date) >= new Date())
+          : fixtures.filter(f => wanted.has(f.fixture?.status?.short));
+        if (status === "SCHEDULED" && !list.length) {
+          // El plan Free no tiene la temporada en curso. En vez de dejar la
+          // pantalla vacía, se ofrecen los últimos partidos de la temporada
+          // disponible para poder analizarlos.
+          list = fixtures.filter(afFinished)
+            .sort((a, b) => new Date(b.fixture.date) - new Date(a.fixture.date))
+            .slice(0, 20);
+          mode = "recent";
+        }
+        if (status !== "SCHEDULED") mode = "finished";
+        const matches = list.map(f => ({
+          id: f.fixture.id,
+          utcDate: f.fixture.date,
+          status: ["NS", "TBD"].includes(f.fixture.status?.short) ? "SCHEDULED" : f.fixture.status?.short,
+          matchday: f.league?.round,
+          competition: { name: afLeague.name, code: afLeague.code, id: afLeague.id, season: afLeague.season },
+          homeTeam: { id: f.teams?.home?.id, name: f.teams?.home?.name, shortName: f.teams?.home?.name, crest: f.teams?.home?.logo },
+          awayTeam: { id: f.teams?.away?.id, name: f.teams?.away?.name, shortName: f.teams?.away?.name, crest: f.teams?.away?.logo },
+          score: { home: f.goals?.home, away: f.goals?.away }
+        }));
+        return res.json({
+          matches, source: "API-Football", season: afLeague.season, mode,
+          quota: afQuotaSnapshot(),
+          note: mode === "recent"
+            ? `El plan Free de API-Football no incluye la temporada en curso. Se muestran los últimos partidos jugados de ${afLeague.season}.`
+            : `Temporada ${afLeague.season} de API-Football (plan Free).`
+        });
+      } catch (e) {
+        if (isAfQuotaError(e)) {
+          return res.json({
+            matches: [], source: "API-Football", season: afLeague.season,
+            warning: e.message, quota: afQuotaSnapshot()
+          });
+        }
+        throw e;
+      }
     }
 
     if (!ensureFD(res)) return;
@@ -222,6 +516,38 @@ app.get("/api/history/matches", async (req, res) => {
         }))
         .filter(m => m.score.home != null && m.score.away != null);
       return res.json({ matches, source: "API-Football 2024", note: "LigaPro usa temporada 2024 por el plan gratis." });
+    }
+
+    const afLeague = getAfLeague(competition);
+    if (afLeague) {
+      if (!ensureAF(res)) return;
+      try {
+        const data = await afSeasonFixtures(afLeague);
+        const matches = (data.response || [])
+          .filter(afFinished)
+          .sort((a, b) => new Date(b.fixture?.date) - new Date(a.fixture?.date))
+          .slice(0, n)
+          .map(f => ({
+            id: f.fixture?.id, utcDate: f.fixture?.date, status: "FINISHED",
+            competition: { name: afLeague.name, code: afLeague.code, season: afLeague.season },
+            homeTeam: { id: f.teams?.home?.id, name: f.teams?.home?.name, crest: f.teams?.home?.logo },
+            awayTeam: { id: f.teams?.away?.id, name: f.teams?.away?.name, crest: f.teams?.away?.logo },
+            score: { home: f.goals?.home, away: f.goals?.away }
+          }))
+          .filter(m => m.score.home != null && m.score.away != null);
+        return res.json({
+          matches, source: "API-Football", season: afLeague.season, quota: afQuotaSnapshot(),
+          note: `Últimos ${matches.length} partidos jugados de la temporada ${afLeague.season} (plan Free de API-Football).`
+        });
+      } catch (e) {
+        if (isAfQuotaError(e)) {
+          return res.json({
+            matches: [], source: "API-Football", season: afLeague.season,
+            warning: e.message, quota: afQuotaSnapshot()
+          });
+        }
+        throw e;
+      }
     }
 
     if (!ensureFD(res)) return;
@@ -552,6 +878,52 @@ app.get("/api/match-analysis", async (req, res) => {
         projection: analysis.projection,
         estimated: { source: "estimated", competitionCode: "LIGAPRO", note: "Valores estimados por promedio de competición. Editables manualmente.", home: { ...defaults }, away: { ...defaults } }
       });
+    }
+
+    const afLeague = getAfLeague(competition);
+    if (afLeague) {
+      if (!ensureAF(res)) return;
+      try {
+        const seasonData = await afSeasonFixtures(afLeague);
+        let f = (seasonData.response || []).find(x => String(x.fixture?.id) === String(matchId));
+        if (!f) {
+          const fx = await af(`/fixtures?id=${encodeURIComponent(matchId)}`);
+          f = fx.response?.[0];
+        }
+        if (!f) return res.status(404).json({ error: "Partido no encontrado en API-Football" });
+        const homeId = f.teams?.home?.id; const awayId = f.teams?.away?.id;
+        const homeName = f.teams?.home?.name || "Local"; const awayName = f.teams?.away?.name || "Visitante";
+        const games = (seasonData.response || []).filter(afFinished).map(canonicalAF);
+        const home = statsFromCanonical(homeId, games, homeName, "home");
+        const away = statsFromCanonical(awayId, games, awayName, "away");
+        const ratings = eloFromGames(games);
+        home.elo = ratings.get(String(homeId)) || 1500;
+        away.elo = ratings.get(String(awayId)) || 1500;
+        const league = leagueBaseline(games);
+        const defaults = getDefaults(afLeague.code);
+        const analysis = buildFootballAnalysis(home, away, defaults, lines, { league });
+        return res.json({
+          match: {
+            id: f.fixture?.id, utcDate: f.fixture?.date, status: f.fixture?.status?.short,
+            venue: f.fixture?.venue?.name,
+            competition: { name: afLeague.name, code: afLeague.code, id: afLeague.id, season: afLeague.season },
+            homeTeam: { id: homeId, name: homeName, crest: f.teams?.home?.logo },
+            awayTeam: { id: awayId, name: awayName, crest: f.teams?.away?.logo }
+          },
+          home, away, league, lines,
+          analysis,
+          projection: analysis.projection,
+          source: "API-Football", season: afLeague.season, quota: afQuotaSnapshot(),
+          estimated: {
+            source: "estimated", competitionCode: afLeague.code,
+            note: `Temporada ${afLeague.season} de API-Football. Valores estimados por promedio de competición; editables manualmente.`,
+            home: { ...defaults }, away: { ...defaults }
+          }
+        });
+      } catch (e) {
+        if (isAfQuotaError(e)) return res.status(e.status || 503).json({ error: e.message, code: "AF_QUOTA", quota: afQuotaSnapshot() });
+        throw e;
+      }
     }
 
     if (!ensureFD(res)) return;
@@ -1293,7 +1665,14 @@ function buildFootballRows(analysis, actual, stats) {
   const actualO15 = totalGoals > 1 ? "OVER" : "UNDER";
   const actualO25 = totalGoals > 2 ? "OVER" : "UNDER";
   const tot = stats?.totals || {};
-  const countActual = key => tot[key] == null ? null : (tot[key] > c[key].line ? "OVER" : "UNDER");
+  const countActual = key => {
+    const cKey = c[key.toLowerCase()];
+    return !cKey || tot[key] == null ? null : (tot[key] > cKey.line ? "OVER" : "UNDER");
+  };
+  const countPick = key => {
+    const cKey = c[key.toLowerCase()];
+    return !cKey || !Number.isFinite(cKey.over) ? null : (cKey.over >= 50 ? "OVER" : "UNDER");
+  };
   const actuals = {
     "1X2": actual1x2, BTTS: actualBtts, O15: actualO15, O25: actualO25,
     CARDS: countActual("cards"), SHOTS: countActual("shots"), CORNERS: countActual("corners")
@@ -1303,9 +1682,9 @@ function buildFootballRows(analysis, actual, stats) {
     BTTS: g.bttsYes >= 50 ? "SI" : "NO",
     O15: g.over15 >= 50 ? "OVER" : "UNDER",
     O25: g.over25 >= 50 ? "OVER" : "UNDER",
-    CARDS: c.cards.over >= 50 ? "OVER" : "UNDER",
-    SHOTS: c.shots.over >= 50 ? "OVER" : "UNDER",
-    CORNERS: c.corners.over >= 50 ? "OVER" : "UNDER"
+    CARDS: countPick("cards"),
+    SHOTS: countPick("shots"),
+    CORNERS: countPick("corners")
   };
   const text = code => code === "L" ? "Ganó local" : code === "V" ? "Ganó visitante" : code === "E" ? "Empate"
     : code === "SI" ? "Sí" : code === "NO" ? "No" : code === "OVER" ? "Más de la línea" : "Menos de la línea";
@@ -1323,11 +1702,13 @@ function buildFootballRows(analysis, actual, stats) {
   ];
   for (const key of ["CARDS", "SHOTS", "CORNERS"]) {
     const label = key === "CARDS" ? "Tarjetas totales" : key === "SHOTS" ? "Tiros totales" : "Córners totales";
-    const line = c[key.toLowerCase()].line;
+    const cKey = c[key.toLowerCase()];
+    if (!cKey || !Number.isFinite(cKey.line)) continue;
+    const line = cKey.line;
     const real = tot[key === "CARDS" ? "cards" : key.toLowerCase()];
     const actualText = real == null ? unknown : (real > line ? "Más de " + line + " (" + real + " reales)" : "Menos de " + line + " (" + real + " reales)");
-    rows.push(makeHRow(key, "OVER", label + " > " + line, c[key.toLowerCase()].over, actualText, actuals[key], picks[key]));
-    rows.push(makeHRow(key, "UNDER", label + " < " + line, c[key.toLowerCase()].under, actualText, actuals[key], picks[key]));
+    rows.push(makeHRow(key, "OVER", label + " > " + line, cKey.over, actualText, actuals[key], picks[key]));
+    rows.push(makeHRow(key, "UNDER", label + " < " + line, cKey.under, actualText, actuals[key], picks[key]));
   }
   return { rows, picks, actuals };
 }
@@ -1417,6 +1798,36 @@ app.get("/api/backtest/match", async (req, res) => {
       compCode = "LIGAPRO";
       matchInfo = { id: f.fixture?.id, utcDate: f.fixture?.date, status: "FINISHED", competition: { name: "LigaPro Serie A", code: "LIGAPRO" }, homeTeam: { id: hid, name: f.teams?.home?.name }, awayTeam: { id: aid, name: f.teams?.away?.name } };
       actual = { home: f.goals?.home, away: f.goals?.away };
+    } else if (getAfLeague(competition)) {
+      const afLeague = getAfLeague(competition);
+      if (!ensureAF(res)) return;
+      try {
+        const seasonData = await afSeasonFixtures(afLeague);
+        let f = (seasonData.response || []).find(x => String(x.fixture?.id) === String(matchId));
+        if (!f) {
+          const fx = await af(`/fixtures?id=${encodeURIComponent(matchId)}`);
+          f = fx.response?.[0];
+        }
+        if (!f) return res.status(404).json({ error: `Partido de ${afLeague.name} no encontrado` });
+        const matchDate = new Date(f.fixture?.date);
+        const hid = f.teams?.home?.id, aid = f.teams?.away?.id;
+        if (!hid || !aid) return res.status(404).json({ error: "Equipos no resueltos" });
+        games = (seasonData.response || []).filter(afFinished).map(canonicalAF)
+          .filter(g => new Date(g.date) < matchDate);
+        home = statsFromCanonical(hid, games, f.teams?.home?.name || "Local", "home");
+        away = statsFromCanonical(aid, games, f.teams?.away?.name || "Visitante", "away");
+        compCode = afLeague.code;
+        matchInfo = {
+          id: f.fixture?.id, utcDate: f.fixture?.date, status: "FINISHED",
+          competition: { name: afLeague.name, code: afLeague.code, id: afLeague.id, season: afLeague.season },
+          homeTeam: { id: hid, name: f.teams?.home?.name },
+          awayTeam: { id: aid, name: f.teams?.away?.name }
+        };
+        actual = { home: f.goals?.home, away: f.goals?.away };
+      } catch (e) {
+        if (isAfQuotaError(e)) return res.status(e.status || 503).json({ error: e.message, code: "AF_QUOTA", quota: afQuotaSnapshot() });
+        throw e;
+      }
     } else {
       if (!ensureFD(res)) return;
       const raw = await fd(`/matches/${encodeURIComponent(matchId)}`);
@@ -1459,7 +1870,7 @@ app.get("/api/backtest/match", async (req, res) => {
     if (actual.home == null || actual.away == null) return res.status(400).json({ error: "El partido todavía no tiene marcador final" });
     const stats = await espnActualFootballStats(matchInfo);
     let marketOdds = null;
-    if (compCode !== "LIGAPRO") {
+    if (!getAfLeague(compCode)) {
       try {
         marketOdds = await footballOddsFor({
           competition: compCode,
@@ -1542,13 +1953,100 @@ function nbaTuneFromQuery(q) {
 app.get("/api/backtest/football", async (req, res) => {
   try {
     const { competition = "PL", days = "60" } = req.query;
-    if (competition === "LIGAPRO") {
-      return res.json({
-        competition, from: "", to: "",
-        summary: { total: 0, hit1X2: 0, acc1X2: 0, hitBTTS: 0, accBTTS: 0, hitOU25: 0, accOU25: 0 },
-        rows: [],
-        note: "LigaPro se analiza desde la selección de partidos pasados (temporada 2024)."
-      });
+    const afLeague = getAfLeague(competition);
+    if (afLeague) {
+      if (!ensureAF(res)) return;
+      try {
+        const n = clampB(parseInt(days, 10) || 60, 10, 120);
+        const seasonData = await afSeasonFixtures(afLeague);
+        const canonical = sortByDate((seasonData.response || []).filter(afFinished).map(canonicalAF));
+        const sample = canonical.slice(-n);
+        const rows = [];
+        const evaluations = [];
+        const tune = footballTuneFromQuery(req.query);
+        const debug = req.query.debug === "1";
+        for (const m of sample) {
+          const matchDate = new Date(m.date);
+          const prior = canonical.filter(x => new Date(x.date) < matchDate);
+          const hs = statsFromCanonical(m.homeId, prior, m.homeName || "Local", "home");
+          const as = statsFromCanonical(m.awayId, prior, m.awayName || "Visitante", "away");
+          if (!hs.played || !as.played) continue;
+          const league = leagueBaseline(prior);
+          const ratings = eloFromGames(prior);
+          hs.elo = ratings.get(String(m.homeId)) || 1500;
+          as.elo = ratings.get(String(m.awayId)) || 1500;
+          const analysis = buildFootballAnalysis(hs, as, getDefaults(afLeague.code), { cards: 3.5, shots: 24.5, corners: 9.5 }, {
+            league, ...tune, marketBlend: tune.marketBlend ?? 0
+          });
+          const p = analysis.p1x2;
+          const pm = analysis.modelP1x2;
+          const g = analysis.goals;
+          const pick = p.home >= p.draw && p.home >= p.away ? "L" : p.draw >= p.away ? "E" : "V";
+          const pickModel = pm.home >= pm.draw && pm.home >= pm.away ? "L" : pm.draw >= pm.away ? "E" : "V";
+          const hg = m.homeScore, ag = m.awayScore;
+          const actual = hg > ag ? "L" : hg < ag ? "V" : "E";
+          const bttsPred = g.bttsYes >= 50 ? "SI" : "NO";
+          const bttsActual = (hg >= 1 && ag >= 1) ? "SI" : "NO";
+          const ouPred = g.over25 >= 50 ? "OVER" : "UNDER";
+          const ouActual = (hg + ag) >= 3 ? "OVER" : "UNDER";
+          evaluations.push(evaluateFootballMatch(analysis.projection, { home: hg, away: ag }));
+          rows.push({
+            date: m.date,
+            match: `${m.homeName || "Local"} vs ${m.awayName || "Visitante"}`,
+            score: `${hg}-${ag}`,
+            pick, actual, hit1X2: pick === actual,
+            pickModel, hit1X2Model: pickModel === actual,
+            usedMarket: false,
+            probs: { L: Number(p.home.toFixed(2)), E: Number(p.draw.toFixed(2)), V: Number(p.away.toFixed(2)) },
+            modelProbs: { L: Number(pm.home.toFixed(2)), E: Number(pm.draw.toFixed(2)), V: Number(pm.away.toFixed(2)) },
+            lambdaH: Number(g.lambdaH.toFixed(2)),
+            lambdaA: Number(g.lambdaA.toFixed(2)),
+            bttsPred, bttsActual, hitBTTS: bttsPred === bttsActual, bttsProb: Number(g.bttsYes.toFixed(1)),
+            ouPred, ouActual, hitOU25: ouPred === ouActual, overProb: Number(g.over25.toFixed(1)),
+            inputs: debug ? {
+              match: `${m.homeName || "Local"} vs ${m.awayName || "Visitante"}`,
+              date: m.date,
+              probs: { home: p.home, draw: p.draw, away: p.away, bttsYes: g.bttsYes, over25: g.over25 },
+              modelProbs: { home: pm.home, draw: pm.draw, away: pm.away },
+              home: hs, away: as, league,
+              actual: { home: hg, away: ag }
+            } : undefined
+          });
+        }
+        const s = {
+          total: rows.length,
+          withOdds: 0,
+          hit1X2: rows.filter(r => r.hit1X2).length,
+          acc1X2: hitPct(rows.filter(r => r.hit1X2).length, rows.length),
+          hit1X2Model: rows.filter(r => r.hit1X2Model).length,
+          acc1X2Model: hitPct(rows.filter(r => r.hit1X2Model).length, rows.length),
+          acc1X2WithOdds: 0,
+          acc1X2ModelWithOdds: 0,
+          hitBTTS: rows.filter(r => r.hitBTTS).length,
+          accBTTS: hitPct(rows.filter(r => r.hitBTTS).length, rows.length),
+          hitOU25: rows.filter(r => r.hitOU25).length,
+          accOU25: hitPct(rows.filter(r => r.hitOU25).length, rows.length)
+        };
+        s.metrics = aggregateEvaluations(evaluations);
+        return res.json({
+          competition, from: canonical[0]?.date?.slice(0, 10) || "", to: canonical[canonical.length - 1]?.date?.slice(0, 10) || "",
+          summary: s,
+          note: `Backtesting de ${afLeague.name} con la temporada ${afLeague.season} de API-Football (plan Free). Sin cuotas de mercado: el 1X2 es solo del modelo.`,
+          rows: debug ? rows : rows.slice(-60).reverse(),
+          source: "API-Football", season: afLeague.season, quota: afQuotaSnapshot()
+        });
+      } catch (e) {
+        if (isAfQuotaError(e)) {
+          return res.json({
+            competition, from: "", to: "",
+            summary: { total: 0, withOdds: 0, hit1X2: 0, acc1X2: 0, hit1X2Model: 0, acc1X2Model: 0, hitBTTS: 0, accBTTS: 0, hitOU25: 0, accOU25: 0 },
+            rows: [],
+            warning: e.message, quota: afQuotaSnapshot(),
+            note: "La cuota diaria de API-Football está agotada. El resto de competiciones y NBA siguen funcionando."
+          });
+        }
+        throw e;
+      }
     }
     if (!ensureFD(res)) return;
     const n = clampB(parseInt(days, 10) || 60, 7, 120);
@@ -1631,8 +2129,8 @@ app.get("/api/backtest/football", async (req, res) => {
         pick, actual, hit1X2: pick === actual,
         pickModel, hit1X2Model: pickModel === actual,
         usedMarket: Boolean(marketOdds),
-        probs: { L: Number(p.home.toFixed(1)), E: Number(p.draw.toFixed(1)), V: Number(p.away.toFixed(1)) },
-        modelProbs: { L: Number(pm.home.toFixed(1)), E: Number(pm.draw.toFixed(1)), V: Number(pm.away.toFixed(1)) },
+        probs: { L: Number(p.home.toFixed(2)), E: Number(p.draw.toFixed(2)), V: Number(p.away.toFixed(2)) },
+        modelProbs: { L: Number(pm.home.toFixed(2)), E: Number(pm.draw.toFixed(2)), V: Number(pm.away.toFixed(2)) },
         lambdaH: Number(g.lambdaH.toFixed(2)),
         lambdaA: Number(g.lambdaA.toFixed(2)),
         bttsPred, bttsActual, hitBTTS: bttsPred === bttsActual, bttsProb: Number(g.bttsYes.toFixed(1)),
@@ -1703,7 +2201,9 @@ app.get("/api/backtest/nba", async (req, res) => {
       const actual = g.scoreHome > g.scoreAway ? "L" : "V";
       const ouPred = projection.probabilities.over != null && projection.probabilities.over >= 0.5 ? "OVER" : "UNDER";
       const totalActual = g.scoreHome + g.scoreAway;
-      const ouActual = totalActual >= line ? "OVER" : "UNDER";
+      const isPush = totalActual === line;
+      const ouActual = isPush ? "PUSH" : totalActual > line ? "OVER" : "UNDER";
+      const ouHit = isPush ? null : ouPred === ouActual;
       evaluations.push(evaluateNbaMatch(projection, { home: g.scoreHome, away: g.scoreAway, line }));
       rows.push({
         date: g.date,
@@ -1714,7 +2214,7 @@ app.get("/api/backtest/nba", async (req, res) => {
         expectedTotal: Number(projection.expected.total.toFixed(1)),
         totalActual,
         line,
-        ouPred, ouActual, hitOU: ouPred === ouActual,
+        ouPred, ouActual, hitOU: ouHit,
         inputs: debug ? {
           match: `${g.home.name} vs ${g.away.name}`,
           date: g.date,
@@ -1723,12 +2223,14 @@ app.get("/api/backtest/nba", async (req, res) => {
         } : undefined
       });
     }
+    const ouChecked = rows.filter(r => r.hitOU != null);
     const s = {
       total: rows.length,
       hitWinner: rows.filter(r => r.hitWinner).length,
       accWinner: hitPct(rows.filter(r => r.hitWinner).length, rows.length),
-      hitOU: rows.filter(r => r.hitOU).length,
-      accOU: hitPct(rows.filter(r => r.hitOU).length, rows.length)
+      checkedOU: ouChecked.length,
+      hitOU: ouChecked.filter(r => r.hitOU).length,
+      accOU: hitPct(ouChecked.filter(r => r.hitOU).length, ouChecked.length)
     };
     s.metrics = aggregateEvaluations(evaluations);
     res.json({ line, summary: s, rows: debug ? rows : rows.slice(-60).reverse() });
@@ -1785,9 +2287,18 @@ app.get("/api/backtest/nba-players", async (req, res) => {
       return res.status(400).json({ error: "No hay suficientes juegos completos para verificar líneas de jugadores." });
     }
     const details = await Promise.all(historyWindow.map(e => espnBoxDetails(e.id)));
-    const leagueAvgPoints = completed.length
-      ? completed.reduce((a, e) => a + e.scoreHome + e.scoreAway, 0) / (completed.length * 2)
-      : 114;
+    // Promedio de liga disponible ANTES de cada juego. Usar el promedio de
+    // toda la muestra (incluidos juegos posteriores) filtraría el futuro
+    // dentro del backtesting.
+    const priorLeagueAverage = new Map();
+    {
+      let points = 0, count = 0;
+      for (const e of completed) {
+        priorLeagueAverage.set(String(e.id), count ? points / (2 * count) : 114);
+        points += e.scoreHome + e.scoreAway;
+        count++;
+      }
+    }
     const history = new Map();
     const evaluations = { PTS: [], REB: [], AST: [] };
     const availability = { projected: 0, played: 0, dnp: 0 };
@@ -1796,6 +2307,7 @@ app.get("/api/backtest/nba-players", async (req, res) => {
     historyWindow.forEach((g, index) => {
       const detail = details[index];
       const evaluating = index >= evalStart;
+      const leagueAvgPoints = priorLeagueAverage.get(String(g.id)) ?? 114;
       const sides = [
         { teamId: String(g.home.id), opponentId: String(g.away.id), teamName: g.home.name },
         { teamId: String(g.away.id), opponentId: String(g.home.id), teamName: g.away.name }
@@ -1841,10 +2353,15 @@ app.get("/api/backtest/nba-players", async (req, res) => {
                 date: g.date,
                 team: side.teamName,
                 player: entry.name,
+                stat,
                 predicted: pred.mean,
                 line: pred.line,
                 probOver: pred.over,
+                probUnder: 1 - pred.over,
+                pick: pickOver ? "OVER" : "UNDER",
+                pickProb: Math.max(pred.over, 1 - pred.over),
                 actual: hasValue ? actualValue : null,
+                diff: hasValue ? actualValue - pred.line : null,
                 overHit,
                 hit: hasValue ? (pickOver === overHit) : null
               });
@@ -1872,9 +2389,10 @@ app.get("/api/backtest/nba-players", async (req, res) => {
       REB: summarizePlayerStat("REB", evaluations.REB),
       AST: summarizePlayerStat("AST", evaluations.AST)
     };
+    const samplesPerStat = clampB(parseInt(req.query.samples, 10) || 20, 5, 40);
     const sampleRows = (key) => evaluations[key]
       .filter(r => r.actual != null)
-      .slice(-12)
+      .slice(-samplesPerStat)
       .reverse();
     res.json({
       games: sample.length,
@@ -1884,7 +2402,9 @@ app.get("/api/backtest/nba-players", async (req, res) => {
       stats,
       availability,
       samples: { PTS: sampleRows("PTS"), REB: sampleRows("REB"), AST: sampleRows("AST") },
-      note: "Cada línea se calcula solo con los partidos anteriores del jugador. La columna MAE mide el error promedio de la proyección; Brier y calibración miden si las probabilidades aciertan con la frecuencia que anuncian."
+      samplesPerStat,
+      sampleMode: "last-evaluations",
+      note: "Cada línea se calcula solo con los partidos anteriores del jugador. Línea = umbral del motor; Pick = lado con mayor probabilidad (OVER si prob. over ≥ 50%, si no UNDER); Real = valor conseguido. Verde = el pick acertó, rojo = falló. MAE mide el error de la proyección; Brier y calibración miden si las probabilidades aciertan con la frecuencia que anuncian."
     });
   } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });

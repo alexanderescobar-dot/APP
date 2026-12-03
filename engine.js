@@ -410,7 +410,7 @@ function addMarket(list, item) {
   list.push({
     ...base,
     probability: round(p * 100, 1),
-    ...(showModelProbability ? { modelProbability: round(evProbability * 100, 1) } : {}),
+    ...(showModelProbability ? { modelProbability: round(evProbability * 100, 2) } : {}),
     odds: hasOdds ? round(odds, 2) : null,
     impliedProbability: hasOdds ? round(impliedProbability(odds) * 100, 1) : null,
     fairProbability: item.fairProbability != null ? round(Number(item.fairProbability) * 100, 1) : null,
@@ -966,14 +966,16 @@ export function evaluateNbaMatch(projection, actual) {
   const totalLine = Number(actual?.line);
   const over = projection.probabilities.over;
   const hasOver = over != null && Number.isFinite(totalLine);
-  const overHit = hasOver ? hg + ag > totalLine : null;
+  const total = hg + ag;
+  const overHit = hasOver ? (total === totalLine ? null : total > totalLine) : null;
+  const validOver = overHit != null;
   return {
     winner: { probability: projection.probabilities.homeWin, outcome: homeWon },
     brier: binaryBrier(projection.probabilities.homeWin, homeWon),
     logLoss: binaryLogLoss(projection.probabilities.homeWin, homeWon),
-    ouPair: hasOver ? { probability: over, outcome: overHit } : null,
-    ouBrier: hasOver ? binaryBrier(over, overHit) : null,
-    ouLogLoss: hasOver ? binaryLogLoss(over, overHit) : null,
+    ouPair: validOver ? { probability: over, outcome: overHit } : null,
+    ouBrier: validOver ? binaryBrier(over, overHit) : null,
+    ouLogLoss: validOver ? binaryLogLoss(over, overHit) : null,
     maeTotal: mae(projection.expected.total, hg + ag),
     maeMargin: mae(projection.expected.margin, hg - ag),
     totalError: (hg + ag) - projection.expected.total,
