@@ -366,7 +366,11 @@ function updateAfQuotaHint(quota) {
   if (!box) return;
   if (!quota) { box.textContent = ""; box.hidden = true; return; }
   box.hidden = false;
-  if (quota.exhausted || quota.remaining === 0) {
+  if (quota.accessBlocked) {
+    var reason = quota.accessReason ? (" Motivo: " + quota.accessReason) : "";
+    box.textContent = "⚠ API-Football bloqueó la cuenta." + reason + " Revisa https://dashboard.api-football.com. Las ligas con datos en caché siguen mostrando partidos; football-data.org y NBA no se ven afectados.";
+    box.className = "hint quota-warn";
+  } else if (quota.exhausted || quota.remaining === 0) {
     box.textContent = "⚠ Cuota diaria de API-Football agotada (" + quota.used + "/" + quota.limit + "). Las ligas de API-Football volverán mañana; football-data.org y NBA siguen funcionando.";
     box.className = "hint quota-warn";
   } else if (quota.remaining != null) {
