@@ -804,6 +804,34 @@ function parlayAdvice(label) {
   return "Evitar como pick principal";
 }
 
+// Motivo corto para que la tabla se entienda sin abrir detalles técnicos.
+function parlayLineReason(family, validation, calibration) {
+  if (family === "1ª mitad" && calibration <= 0.8) {
+    return "La 1ª mitad hace pocos goles; el backtest la bajó fuerte.";
+  }
+  if (validation === "estimado") {
+    return "No hay historial real de esta línea; es un promedio.";
+  }
+  if (calibration <= 0.85) {
+    return "El backtest la bajó: el modelo la sobreestimaba.";
+  }
+  if (calibration < 0.95) {
+    return "El modelo la sobreestimaba; el porcentaje ya está ajustado.";
+  }
+  if (family === "1ª mitad") {
+    return "Se basa en el reparto de goles por mitad, no en un backtest directo.";
+  }
+  if (family === "Equipo marca") {
+    return "El equipo suele marcar, pero la línea no tiene backtest propio.";
+  }
+  if (family === "Goles totales" || family === "Ambos marcan") {
+    return validation === "validado"
+      ? "Comprobada con partidos ya jugados."
+      : "Sale del modelo de goles; no tiene backtest propio.";
+  }
+  return "Sale del modelo; no tiene backtest propio.";
+}
+
 function buildParlayLines(match, analysis) {
   const probs = analysis?.projection?.probabilities || {};
   const expected = analysis?.projection?.expected || {};
@@ -843,6 +871,7 @@ function buildParlayLines(match, analysis) {
       advice: parlayAdvice(label),
       validation,
       validationLabel: PARLAY_VALIDATION_LABEL[validation] || validation,
+      reason: parlayLineReason(family, validation, calibration),
       note: (note || "") + calibrationNote
     });
   };
@@ -1084,7 +1113,7 @@ app.get("/api/parlay/football", async (req, res) => {
         estimatedLines: allLines.filter(l => l.validation === "estimado").length
       },
       skipped,
-      note: "Ningún parley es 100% seguro. La probabilidad combinada es el producto de las líneas ya ajustadas. El conservador solo usa BTTS y Over/Under 2.5 (validados con resultados); goles por equipo y 1ª mitad son del modelo con ajuste de backtest; tarjetas, córners y tiros son estimados. La columna Modelo muestra la probabilidad sin ajustar."
+      note: "Ningún parley es 100% seguro. Solo BTTS y Over/Under 2.5 están validados con resultados; el resto es modelo o estimación."
     };
     setCache(cacheKey, payload);
     res.json(payload);

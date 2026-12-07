@@ -412,67 +412,147 @@
     }
   }
 
-  function parlayRow(l, includeFamily){
-    var tr = document.createElement("tr");
-    addCell(tr, l.match || "-");
-    if (includeFamily) addCell(tr, l.family || "-");
-    addCell(tr, l.market || "-");
-    addCell(tr, l.probability == null ? "-" : fmt(l.probability, 1) + "%");
-    addCell(tr, l.modelProbability == null ? "-" : fmt(l.modelProbability, 1) + "%");
-    var conf = document.createElement("td");
-    conf.textContent = (l.label || "-") + " (" + fmt(l.confidence, 1) + ")";
-    tr.appendChild(conf);
-    var val = document.createElement("td");
-    val.textContent = l.validationLabel || l.validation || "-";
-    val.title = l.note || "";
-    tr.appendChild(val);
-    return tr;
+  function fmtKickoff(iso){
+    if(!iso) return "";
+    var d = new Date(iso);
+    if(isNaN(d.getTime())) return "";
+    try {
+      return d.toLocaleString("es-ES", { weekday:"short", day:"2-digit", month:"short", hour:"2-digit", minute:"2-digit" });
+    } catch(e){ return d.toLocaleString(); }
   }
 
-  function parlayLegRow(l){
-    var tr = document.createElement("tr");
-    addCell(tr, l.match || "-");
-    addCell(tr, l.market || "-");
-    addCell(tr, l.pick || "-");
-    addCell(tr, l.probability == null ? "-" : fmt(l.probability, 1) + "%");
-    addCell(tr, l.modelProbability == null ? "-" : fmt(l.modelProbability, 1) + "%");
-    addCell(tr, l.joint == null ? "-" : fmt(l.joint, 1) + "%");
-    addCell(tr, (l.label || "-") + " (" + fmt(l.confidence, 1) + ")");
-    var val = document.createElement("td");
-    val.textContent = l.validationLabel || l.validation || "-";
-    val.title = l.note || "";
-    tr.appendChild(val);
-    return tr;
+  function pctClass(p){
+    if(p >= 65) return "pct-high";
+    if(p >= 55) return "pct-mid";
+    return "pct-low";
+  }
+
+  function parlayReason(l){
+    return l.reason || l.validationLabel || l.validation || "-";
+  }
+
+  function buildLineTable(lines, includeMatch){
+    var table = document.createElement("table");
+    var thead = document.createElement("thead");
+    thead.innerHTML = includeMatch
+      ? "<tr><th>Partido</th><th>Línea</th><th>%</th><th>Por qué</th></tr>"
+      : "<tr><th>Línea</th><th>%</th><th>Por qué</th></tr>";
+    table.appendChild(thead);
+    var tbody = document.createElement("tbody");
+    lines.forEach(function(l){
+      var tr = document.createElement("tr");
+      if(includeMatch) addCell(tr, l.match || "-");
+      addCell(tr, l.market || "-");
+      var pct = document.createElement("td");
+      pct.className = pctClass(l.probability);
+      pct.textContent = l.probability == null ? "-" : fmt(l.probability, 1) + "%";
+      tr.appendChild(pct);
+      var why = document.createElement("td");
+      why.className = "parlay-reason";
+      why.textContent = parlayReason(l);
+      tr.appendChild(why);
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    return table;
   }
 
   function renderParlayTier(container, title, tier, note){
-    if (!tier || !tier.legs || !tier.legs.length){
-      var empty = document.createElement("p");
-      empty.className = "hint";
-      empty.textContent = title + ": " + ((tier && tier.note) || "sin líneas suficientes.");
-      container.appendChild(empty);
-      return;
-    }
     var wrap = document.createElement("div");
     wrap.className = "table-wrap";
     var h = document.createElement("h3");
+    if (!tier || !tier.legs || !tier.legs.length){
+      h.textContent = title;
+      wrap.appendChild(h);
+      var empty = document.createElement("p");
+      empty.className = "hint";
+      empty.textContent = (tier && tier.note) || "Sin líneas suficientes.";
+      wrap.appendChild(empty);
+      container.appendChild(wrap);
+      return;
+    }
     h.textContent = title + " · " + fmt(tier.probability, 1) + "% (" + (tier.label || "-") + ")";
     wrap.appendChild(h);
-
-    var table = document.createElement("table");
-    var thead = document.createElement("thead");
-    thead.innerHTML = "<tr><th>Partido</th><th>Mercado</th><th>Pick</th><th>Prob.</th><th>Modelo</th><th>Acumulado</th><th>Confianza</th><th>Validación</th></tr>";
-    table.appendChild(thead);
-    var tbody = document.createElement("tbody");
-    tier.legs.forEach(function(l){ tbody.appendChild(parlayLegRow(l)); });
-    table.appendChild(tbody);
-    wrap.appendChild(table);
-
+    wrap.appendChild(buildLineTable(tier.legs, true));
     var p = document.createElement("p");
     p.className = "hint";
     p.textContent = note;
     wrap.appendChild(p);
     container.appendChild(wrap);
+  }
+
+  function renderMatchBreakdown(container, lines){
+    container.innerHTML = "";
+    var title = document.createElement("h2");
+    title.textContent = "Líneas por partido";
+    container.appendChild(title);
+
+    var groups = new Map();
+    (lines || []).forEach(function(l){
+      var key = l.matchId || l.match;
+      if(!groups.has(key)){
+        groups.set(key, {
+          match: l.match || "-",
+          competition: l.competition || "",
+          kickoff: l.kickoff,
+          lines: []
+        });
+      }
+      groups.get(key).lines.push(l);
+    });
+
+    if(!groups.size){
+      var empty = document.createElement("p");
+      empty.className = "hint";
+      empty.textContent = "No hay líneas para mostrar.";
+      container.appendChild(empty);
+      return;
+    }
+
+    var list = Array.from(groups.values());
+    list.forEach(function(g){
+      g.best = Math.max.apply(null, g.lines.map(function(l){ return Number(l.probability) || 0; }));
+    });
+    list.sort(function(a, b){ return b.best - a.best; });
+
+    list.forEach(function(g){
+      var h = document.createElement("h3");
+      h.className = "parlay-match";
+      h.textContent = g.match;
+      container.appendChild(h);
+
+      var meta = document.createElement("p");
+      meta.className = "parlay-match-meta";
+      meta.textContent = [g.competition, fmtKickoff(g.kickoff)].filter(Boolean).join(" · ");
+      container.appendChild(meta);
+
+      var sorted = g.lines.slice().sort(function(a, b){
+        return (Number(b.probability) || 0) - (Number(a.probability) || 0);
+      });
+      var high = sorted.filter(function(l){ return Number(l.probability) >= 65; });
+      var low = sorted.filter(function(l){ return Number(l.probability) < 65; });
+
+      if(high.length){
+        var hs = document.createElement("p");
+        hs.className = "parlay-sub";
+        hs.textContent = "Alta probabilidad · 65% o más";
+        container.appendChild(hs);
+        container.appendChild(buildLineTable(high, false));
+      } else {
+        var none = document.createElement("p");
+        none.className = "hint";
+        none.textContent = "Sin líneas de alta probabilidad en este partido.";
+        container.appendChild(none);
+      }
+
+      if(low.length){
+        var ls = document.createElement("p");
+        ls.className = "parlay-sub parlay-sub-low";
+        ls.textContent = "Menor probabilidad · ordenadas de mayor a menor";
+        container.appendChild(ls);
+        container.appendChild(buildLineTable(low, false));
+      }
+    });
   }
 
   async function runParlay(){
@@ -482,29 +562,28 @@
       var days = daysSel ? daysSel.value : "2";
       var data = await fetchJson("/api/parlay/football?days=" + encodeURIComponent(days));
       var s = data.summary || {};
+      var all = data.lines || [];
+      var highCount = all.filter(function(l){ return Number(l.probability) >= 65; }).length;
+      var p = data.parlay || {};
       var box = el("bt-parlay-summary"); box.innerHTML = "";
       addProb(box, "Partidos", s.matches == null ? 0 : s.matches, "");
-      addProb(box, "Líneas", s.lines == null ? 0 : s.lines, "");
-      addProb(box, "Validadas", s.validatedLines == null ? 0 : s.validatedLines, "");
-      var p = data.parlay || {};
-      addProb(box, "Parley", p.legs ? p.legs.length : 0, " líneas");
-      addProb(box, "Prob. combinada", p.probability == null ? "-" : fmt(p.probability, 1), p.probability == null ? "" : "%");
+      addProb(box, "Líneas alta prob.", highCount, "");
+      addProb(box, "Parley combinado", p.probability == null ? "-" : fmt(p.probability, 1), p.probability == null ? "" : "%");
       box.hidden = false;
 
       var tiers = el("bt-parlay-tiers"); tiers.innerHTML = "";
-      renderParlayTier(tiers, "Parley recomendado · validado + modelo", data.parlay,
-        "Prioriza las líneas con mayor probabilidad ajustada. Solo BTTS y O/U 2.5 tienen backtest directo; las demás se ajustan con el backtest. La columna Prob. ya está ajustada; Modelo es el valor crudo. Cada línea extra reduce la probabilidad final.");
-      renderParlayTier(tiers, "Parley conservador · solo mercados validados", data.conservative,
-        "Solo BTTS y Over/Under 2.5, los dos mercados comprobados con resultados históricos. Menos líneas, pero es la opción con respaldo real.");
-      renderParlayTier(tiers, "Parley ampliado · incluye estimados", data.extended,
-        "Toma un mercado por familia: goles, equipo que marca, 1ª mitad, tarjetas, córners y tiros. Las líneas estimadas son promedios de la competición sin datos reales de esos eventos, así que la probabilidad es orientativa.");
+      renderParlayTier(tiers, "Parley recomendado", data.parlay,
+        "Las líneas más probables entre mercados validados y de modelo. Cada línea extra baja el porcentaje final.");
+      renderParlayTier(tiers, "Parley conservador", data.conservative,
+        "Solo BTTS y Over/Under 2.5, los únicos con backtest directo.");
+      renderParlayTier(tiers, "Parley ampliado", data.extended,
+        "Incluye una línea estimada por familia. Es el más riesgoso.");
 
-      var linesBody = el("bt-parlay-lines"); linesBody.innerHTML = "";
-      (data.lines || []).slice(0, 80).forEach(function(l){ linesBody.appendChild(parlayRow(l, true)); });
-      el("bt-parlay-lines-wrap").hidden = false;
-      el("bt-parlay-note").textContent = data.note || "";
+      renderMatchBreakdown(el("bt-parlay-matches"), all);
+
+      el("bt-parlay-note").textContent = "Ningún parley es 100% seguro. La probabilidad combinada es el producto de las líneas ya ajustadas. Verde = 65% o más, ámbar = 55–65%, rojo = menos de 55%.";
       setStatus("bt-parlay-status", s.matches
-        ? ("Listo: " + s.matches + " partidos y " + s.lines + " líneas.")
+        ? ("Listo: " + s.matches + " partidos, " + s.lines + " líneas (" + highCount + " de alta probabilidad).")
         : "No hay partidos próximos en las competiciones disponibles.");
     } catch(e){
       setStatus("bt-parlay-status", "Error: " + e.message, true);

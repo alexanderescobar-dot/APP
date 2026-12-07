@@ -38,6 +38,24 @@ input, select, textarea {
 .actions { margin-top: 16px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
 .inline-label { margin-bottom: 0; }
 #bt-parlay-days { width: auto; margin-top: 0; }
+#bt-parlay-matches { margin-top: 12px; }
+#bt-parlay-matches h2 { margin: 30px 0 4px; }
+#bt-parlay-matches th, #bt-parlay-matches td { padding: 8px 10px; }
+#bt-parlay-tiers h3 { margin-bottom: 6px; }
+.parlay-match {
+  margin: 24px 0 2px; padding-left: 10px; font-size: 1.05rem;
+  border-left: 3px solid var(--accent2);
+}
+.parlay-match-meta { margin: 0 0 10px 13px; color: var(--muted); font-size: 0.82rem; }
+.parlay-sub {
+  margin: 12px 0 4px; font-size: 0.76rem; letter-spacing: 0.05em;
+  text-transform: uppercase; color: #86efac;
+}
+.parlay-sub-low { color: var(--muted); }
+.parlay-reason { color: #cbd5e1; font-size: 0.9rem; }
+.pct-high { color: #86efac; font-weight: bold; white-space: nowrap; }
+.pct-mid { color: #fcd34d; font-weight: bold; white-space: nowrap; }
+.pct-low { color: #fca5a5; font-weight: bold; white-space: nowrap; }
 button {
   background: var(--accent); color: #052e16; border: none; padding: 12px 18px;
   border-radius: 8px; font-weight: bold; cursor: pointer;

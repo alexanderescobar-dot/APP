@@ -308,7 +308,7 @@
 
     <section class="card" id="bt-parlay-card">
       <h2>Parley del día</h2>
-      <p class="hint">Arma un parley con las líneas más probables de los próximos partidos. Solo <strong>BTTS</strong> y <strong>Over/Under 2.5</strong> están validados con resultados; goles por equipo y 1ª mitad son del modelo (con ajuste por backtest); tarjetas, tiros y córners son estimaciones. <strong>Ningún parley es 100% seguro.</strong> <em>Prob.</em> es la probabilidad ajustada; <em>Modelo</em> es la probabilidad cruda del modelo.</p>
+      <p class="hint">Cada partido aparece como subtítulo con sus líneas ordenadas: primero las de <strong>alta probabilidad</strong> y luego las menores, con el motivo. Solo <strong>BTTS</strong> y <strong>Over/Under 2.5</strong> están validados con resultados; el resto es modelo o estimación. <strong>Ningún parley es 100% seguro.</strong></p>
       <div class="actions">
         <button type="button" id="bt-parlay-btn">Armar parley del día</button>
         <label for="bt-parlay-days" class="inline-label">Ventana</label>
@@ -323,13 +323,7 @@
 
       <div id="bt-parlay-tiers"></div>
 
-      <div class="table-wrap" id="bt-parlay-lines-wrap" hidden>
-        <h3>Todas las líneas del día</h3>
-        <table>
-          <thead><tr><th>Partido</th><th>Familia</th><th>Mercado</th><th>Prob.</th><th>Modelo</th><th>Confianza</th><th>Validación</th></tr></thead>
-          <tbody id="bt-parlay-lines"></tbody>
-        </table>
-      </div>
+      <div id="bt-parlay-matches"></div>
 
       <p id="bt-parlay-note" class="hint"></p>
     </section>
