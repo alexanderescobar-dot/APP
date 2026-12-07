@@ -36,6 +36,8 @@ input, select, textarea {
   border: 1px solid #374151; background: #111827; color: var(--text);
 }
 .actions { margin-top: 16px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+.inline-label { margin-bottom: 0; }
+#bt-parlay-days { width: auto; margin-top: 0; }
 button {
   background: var(--accent); color: #052e16; border: none; padding: 12px 18px;
   border-radius: 8px; font-weight: bold; cursor: pointer;

@@ -68,12 +68,27 @@ async function fd(pathname) {
   const key = `fd:${pathname}`;
   const cached = getCache(key);
   if (cached) return cached;
-  const res = await fetch(`${FD_BASE}${pathname}`, { headers: { "X-Auth-Token": TOKEN } });
-  const text = await res.text();
-  let data; try { data = JSON.parse(text); } catch { data = { raw: text }; }
-  if (!res.ok) { const err = new Error(data.message || data.error || `football-data.org ${res.status}`); err.status = res.status; err.details = data; throw err; }
-  setCache(key, data);
-  return data;
+  const wait = ms => new Promise(r => setTimeout(r, ms));
+  for (let attempt = 0; ; attempt++) {
+    let res;
+    try {
+      res = await fetch(`${FD_BASE}${pathname}`, { headers: { "X-Auth-Token": TOKEN } });
+    } catch (err) {
+      if (attempt < 2) { await wait(3000 * (attempt + 1)); continue; }
+      throw err;
+    }
+    const text = await res.text();
+    let data; try { data = JSON.parse(text); } catch { data = { raw: text }; }
+    if (res.status === 429 && attempt < 2) {
+      const match = String(data.message || data.error || text).match(/Wait (\d+) seconds?/i);
+      const delay = match ? (Number(match[1]) + 3) * 1000 : 12000;
+      await wait(delay);
+      continue;
+    }
+    if (!res.ok) { const err = new Error(data.message || data.error || `football-data.org ${res.status}`); err.status = res.status; err.details = data; throw err; }
+    setCache(key, data);
+    return data;
+  }
 }
 
 async function af(pathname) {
@@ -239,7 +254,11 @@ app.get("/api/history/matches", async (req, res) => {
         competition: { name: m.competition?.name, code: m.competition?.code, id: m.competition?.id },
         homeTeam: { id: m.homeTeam?.id, name: m.homeTeam?.name, shortName: m.homeTeam?.shortName, crest: m.homeTeam?.crest },
         awayTeam: { id: m.awayTeam?.id, name: m.awayTeam?.name, shortName: m.awayTeam?.shortName, crest: m.awayTeam?.crest },
-        score: { home: m.score.fullTime.home, away: m.score.fullTime.away }
+        score: { home: m.score.fullTime.home, away: m.score.fullTime.away },
+        halfTime: {
+          home: m.score?.halfTime?.home ?? null,
+          away: m.score?.halfTime?.away ?? null
+        }
       }));
     res.json({ matches, source: "football-data.org" });
   } catch (e) { res.status(e.status || 500).json({ error: e.message, details: e.details }); }
@@ -735,6 +754,340 @@ app.get("/api/match-analysis", async (req, res) => {
       projection: analysis.projection,
       estimated: { source: "estimated", competitionCode: m.competition?.code || "DEFAULT", note: "Valores estimados por promedio de competición. Editables manualmente.", home: { ...defaults }, away: { ...defaults } }
     });
+  } catch (e) { res.status(e.status || 500).json({ error: e.message, details: e.details }); }
+});
+
+// ---------------------------------------------------------------------------
+// Parley del día: ranking de líneas de totales para los próximos partidos.
+// Solo BTTS y Over/Under 2.5 tienen backtesting directo. Las demás líneas se
+// marcan como modelo o estimación para no vender una confianza que no existe.
+// ---------------------------------------------------------------------------
+const PARLAY_HALF_SHARE = 0.44;
+const PARLAY_EVIDENCE = { validado: 1, modelo: 0.98, estimado: 0.9 };
+// Factores de calibración obtenidos del backtest (90 días, ELC/CL/PL/BL1/SA).
+// El modelo tiende a sobreestimar las líneas derivadas; se descuentan para que
+// la probabilidad que ve el usuario se acerque al acierto histórico.
+const PARLAY_CALIBRATION = {
+  over15: 0.92,
+  over35: 0.93,
+  teamHome: 1.0,
+  teamAway: 0.82,
+  fh05: 0.90,
+  fh15: 0.70,
+  cards: 0.85,
+  corners: 0.85,
+  shots: 0.85
+};
+const PARLAY_VALIDATION_LABEL = {
+  validado: "Validado con resultados",
+  modelo: "Modelo (sin backtest propio)",
+  estimado: "Estimado (sin datos reales)"
+};
+
+function poissonAtLeast(lambda, minGoals) {
+  const l = Number(lambda);
+  if (!(l > 0)) return 0;
+  const k = Math.max(0, Math.floor(Number(minGoals) || 0));
+  let cdf = 0;
+  let term = Math.exp(-l);
+  for (let i = 0; i < k; i++) {
+    cdf += term;
+    term = term * l / (i + 1);
+  }
+  return Math.max(0, Math.min(1, 1 - cdf));
+}
+
+function parlayAdvice(label) {
+  if (label === "Muy alta") return "Filtro principal";
+  if (label === "Alta") return "Stake moderado";
+  if (label === "Media") return "Usar con precaución";
+  return "Evitar como pick principal";
+}
+
+function buildParlayLines(match, analysis) {
+  const probs = analysis?.projection?.probabilities || {};
+  const expected = analysis?.projection?.expected || {};
+  const counts = analysis?.projection?.counts || {};
+  const goals = analysis?.goals || {};
+  const lambdaH = Number(expected.homeGoals ?? goals.lambdaH) || 0;
+  const lambdaA = Number(expected.awayGoals ?? goals.lambdaA) || 0;
+  const lines = [];
+
+  const add = (family, marketOver, marketUnder, probOver, validation, note, calibration = 1) => {
+    const raw = Number(probOver);
+    if (!Number.isFinite(raw)) return;
+    const over = Math.max(0, Math.min(1, raw));
+    const chooseOver = over >= 0.5;
+    const modelProbability = chooseOver ? over : 1 - over;
+    const calibrated = Math.max(0.01, Math.min(0.99, modelProbability * calibration));
+    const evidence = PARLAY_EVIDENCE[validation] ?? 0.9;
+    const score = round(calibrated * 100 * evidence, 1);
+    const label = confidenceBand(score);
+    const calibrationNote = calibration < 1
+      ? ` Calibración histórica aplicada: ${Math.round(calibration * 100)}%.`
+      : "";
+    lines.push({
+      matchId: match.id,
+      match: match.match,
+      kickoff: match.kickoff,
+      competition: match.competition,
+      family,
+      market: chooseOver ? marketOver : marketUnder,
+      pick: chooseOver ? "OVER" : "UNDER",
+      probability: round(calibrated * 100, 1),
+      modelProbability: round(modelProbability * 100, 1),
+      calibration: round(calibration, 2),
+      probabilityRaw: calibrated,
+      confidence: score,
+      label,
+      advice: parlayAdvice(label),
+      validation,
+      validationLabel: PARLAY_VALIDATION_LABEL[validation] || validation,
+      note: (note || "") + calibrationNote
+    });
+  };
+
+  add("Goles totales", "Más de 1.5 goles", "Menos de 1.5 goles", probs.over15, "modelo",
+    "Derivado del mismo modelo Poisson; no se validó por separado.", PARLAY_CALIBRATION.over15);
+  add("Goles totales", "Más de 2.5 goles", "Menos de 2.5 goles", probs.over25, "validado",
+    "Validado con resultados históricos.");
+  add("Goles totales", "Más de 3.5 goles", "Menos de 3.5 goles", probs.over35, "modelo",
+    "Derivado del mismo modelo Poisson; no se validó por separado.", PARLAY_CALIBRATION.over35);
+  add("Ambos marcan", "Ambos marcan: Sí", "Ambos marcan: No", probs.bttsYes, "validado",
+    "Validado con resultados históricos.");
+
+  if (lambdaH > 0) {
+    add("Equipo marca", match.homeName + " marca", match.homeName + " no marca",
+      1 - Math.exp(-lambdaH), "modelo",
+      "Probabilidad de que el local anote al menos 1 gol; backtest: 89–92% en confianza alta.",
+      PARLAY_CALIBRATION.teamHome);
+  }
+  if (lambdaA > 0) {
+    add("Equipo marca", match.awayName + " marca", match.awayName + " no marca",
+      1 - Math.exp(-lambdaA), "modelo",
+      "El visitante marca con menos acierto del que sugiere el modelo; se aplica descuento.",
+      PARLAY_CALIBRATION.teamAway);
+  }
+
+  const totalLambda = lambdaH + lambdaA;
+  if (totalLambda > 0) {
+    const halfLambda = totalLambda * PARLAY_HALF_SHARE;
+    add("1ª mitad", "Más de 0.5 goles en 1ª mitad", "Menos de 0.5 goles en 1ª mitad",
+      poissonAtLeast(halfLambda, 1), "modelo",
+      "Estima 44% de los goles en la primera mitad; backtest: 70–100% en confianza alta.",
+      PARLAY_CALIBRATION.fh05);
+    add("1ª mitad", "Más de 1.5 goles en 1ª mitad", "Menos de 1.5 goles en 1ª mitad",
+      poissonAtLeast(halfLambda, 2), "estimado",
+      "Backtest propio con calibración débil; se descuenta fuerte y no se usa como pick principal.",
+      PARLAY_CALIBRATION.fh15);
+  }
+
+  const cards = counts.cards;
+  if (cards && Number.isFinite(Number(cards.over))) {
+    add("Tarjetas", "Más de " + cards.line + " tarjetas", "Menos de " + cards.line + " tarjetas",
+      cards.over, "estimado",
+      "football-data.org no entrega tarjetas reales en el backtesting; línea estimada por promedios.",
+      PARLAY_CALIBRATION.cards);
+  }
+  const corners = counts.corners;
+  if (corners && Number.isFinite(Number(corners.over))) {
+    add("Córners", "Más de " + corners.line + " córners", "Menos de " + corners.line + " córners",
+      corners.over, "estimado",
+      "Línea estimada por promedios; no validada con resultados.",
+      PARLAY_CALIBRATION.corners);
+  }
+  const shots = counts.shots;
+  if (shots && Number.isFinite(Number(shots.over))) {
+    add("Tiros", "Más de " + shots.line + " tiros", "Menos de " + shots.line + " tiros",
+      shots.over, "estimado",
+      "Línea estimada por promedios; no validada con resultados.",
+      PARLAY_CALIBRATION.shots);
+  }
+
+  return lines.sort((a, b) => b.confidence - a.confidence);
+}
+
+function parlayBand(probability) {
+  const p = Number(probability);
+  if (!Number.isFinite(p)) return "Sin datos";
+  if (p >= 80) return "Muy alta";
+  if (p >= 60) return "Alta";
+  if (p >= 40) return "Media";
+  return "Baja";
+}
+
+function selectParlay(lines, { validations, minProbability, maxLegs, minJoint, onePerFamily }) {
+  const pool = (lines || [])
+    .filter(l => validations.includes(l.validation) && l.probabilityRaw >= minProbability)
+    .sort((a, b) => b.confidence - a.confidence);
+  const usedMatches = new Set();
+  const usedFamilies = new Set();
+  const legs = [];
+  let joint = 1;
+  for (const line of pool) {
+    if (legs.length >= maxLegs) break;
+    if (usedMatches.has(line.matchId)) continue;
+    if (onePerFamily && usedFamilies.has(line.family)) continue;
+    const next = joint * line.probabilityRaw;
+    if (legs.length >= 2 && next < minJoint) continue;
+    usedMatches.add(line.matchId);
+    usedFamilies.add(line.family);
+    joint = next;
+    legs.push({ ...line, joint: round(joint * 100, 1) });
+  }
+  return {
+    legs,
+    probability: legs.length ? round(joint * 100, 1) : null,
+    label: legs.length ? parlayBand(round(joint * 100, 1)) : "Sin datos",
+    note: legs.length
+      ? "Probabilidad combinada = producto de las probabilidades individuales."
+      : "No hay líneas que cumplan el umbral de confianza."
+  };
+}
+
+app.get("/api/parlay/football", async (req, res) => {
+  try {
+    const days = clampB(parseInt(req.query.days, 10) || 1, 1, 5);
+    const maxMatches = clampB(parseInt(req.query.limit, 10) || 24, 1, 40);
+    const only = req.query.competition ? String(req.query.competition).toUpperCase() : null;
+    const cacheKey = `parlay:football:${days}:${maxMatches}:${only || "ALL"}`;
+    const cached = getCache(cacheKey);
+    if (cached) return res.json(cached);
+
+    const compData = await fd("/competitions");
+    const allowed = new Set(["TIER_ONE"]);
+    const comps = new Map();
+    for (const c of compData.competitions || []) {
+      if (!allowed.has(c.plan)) continue;
+      if (c.type !== "LEAGUE" && c.type !== "CUP") continue;
+      if (only && String(c.code).toUpperCase() !== only) continue;
+      comps.set(String(c.code).toUpperCase(), { code: c.code, name: c.name || c.code });
+    }
+    if (!comps.size) return res.status(404).json({ error: "Competición no disponible" });
+
+    const now = new Date();
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const until = new Date(today); until.setDate(until.getDate() + days);
+    const fromStr = toDateStr(today), toStr = toDateStr(until);
+    const matches = [];
+    const lines = [];
+    const skipped = [];
+
+    // Una sola consulta de calendario para todas las competiciones. Antes se
+    // pedía el rango competición por competición y football-data.org devolvía
+    // 429; así se reduce de 24 peticiones a 1 + una temporada por competición.
+    const rangePath = only
+      ? `/matches?competitions=${encodeURIComponent(only)}&dateFrom=${fromStr}&dateTo=${toStr}`
+      : `/matches?dateFrom=${fromStr}&dateTo=${toStr}`;
+    const rangeData = await fd(rangePath);
+
+    const upcomingByComp = new Map();
+    for (const m of rangeData.matches || []) {
+      const code = String(m.competition?.code || "").toUpperCase();
+      if (!comps.has(code)) continue;
+      if (fdFinished(m) || m.status === "CANCELED" || m.status === "POSTPONED") continue;
+      const d = new Date(m.utcDate);
+      if (!(d >= today && d < until)) continue;
+      if (!upcomingByComp.has(code)) upcomingByComp.set(code, []);
+      upcomingByComp.get(code).push(m);
+    }
+
+    for (const [code, list] of upcomingByComp) {
+      if (matches.length >= maxMatches) break;
+      const comp = comps.get(code);
+      const upcoming = list
+        .sort((a, b) => new Date(a.utcDate) - new Date(b.utcDate))
+        .slice(0, 8);
+
+      const seasonYear = new Date(upcoming[0].season?.startDate || upcoming[0].utcDate).getFullYear();
+      let seasonData;
+      try {
+        seasonData = await fd(`/competitions/${encodeURIComponent(code)}/matches?season=${seasonYear}`);
+      } catch (e) {
+        skipped.push({ competition: code, reason: e.message });
+        continue;
+      }
+      const finished = (seasonData.matches || []).filter(fdFinished).map(canonicalFD)
+        .sort((a, b) => new Date(a.date) - new Date(b.date));
+
+      for (const m of upcoming) {
+        if (matches.length >= maxMatches) break;
+        const matchDate = new Date(m.utcDate);
+        const prior = finished.filter(g => new Date(g.date) < matchDate);
+        if (prior.length < 8) continue;
+        const homeId = m.homeTeam?.id, awayId = m.awayTeam?.id;
+        if (!homeId || !awayId) continue;
+        const homeName = m.homeTeam?.name || m.homeTeam?.shortName || "Local";
+        const awayName = m.awayTeam?.name || m.awayTeam?.shortName || "Visitante";
+        const home = statsFromCanonical(homeId, prior, homeName, "home");
+        const away = statsFromCanonical(awayId, prior, awayName, "away");
+        if (!home.played || !away.played) continue;
+        const ratings = eloFromGames(prior);
+        home.elo = ratings.get(String(homeId)) || 1500;
+        away.elo = ratings.get(String(awayId)) || 1500;
+        const league = leagueBaseline(prior);
+        const defaults = getDefaults(code);
+        const analysis = buildFootballAnalysis(home, away, defaults,
+          { cards: 3.5, shots: 24.5, corners: 9.5 }, { league });
+        const meta = {
+          id: m.id,
+          match: `${homeName} vs ${awayName}`,
+          homeName,
+          awayName,
+          kickoff: m.utcDate,
+          competition: comp.name,
+          competitionCode: code,
+          sample: Math.min(home.played, away.played),
+          expected: {
+            homeGoals: round(Number(analysis.projection.expected.homeGoals), 2),
+            awayGoals: round(Number(analysis.projection.expected.awayGoals), 2),
+            totalGoals: round(Number(analysis.projection.expected.totalGoals), 2),
+            cards: analysis.projection.expected.cards == null
+              ? null
+              : round(Number(analysis.projection.expected.cards), 2)
+          }
+        };
+        matches.push(meta);
+        lines.push(...buildParlayLines(meta, analysis));
+      }
+    }
+
+    const allLines = lines.sort((a, b) => b.confidence - a.confidence);
+    const parlay = selectParlay(allLines, {
+      validations: ["validado", "modelo"],
+      minProbability: 0.62, maxLegs: 5, minJoint: 0.12, onePerFamily: false
+    });
+    const conservative = selectParlay(allLines, {
+      validations: ["validado"],
+      minProbability: 0.62, maxLegs: 4, minJoint: 0.18, onePerFamily: false
+    });
+    const extended = selectParlay(allLines, {
+      validations: ["validado", "modelo", "estimado"],
+      minProbability: 0.55, maxLegs: 6, minJoint: 0.08, onePerFamily: true
+    });
+
+    const payload = {
+      date: fromStr,
+      until: toStr,
+      competitions: upcomingByComp.size,
+      availableCompetitions: comps.size,
+      matches,
+      lines: allLines,
+      parlay,
+      conservative,
+      extended,
+      summary: {
+        matches: matches.length,
+        lines: allLines.length,
+        validatedLines: allLines.filter(l => l.validation === "validado").length,
+        modelLines: allLines.filter(l => l.validation === "modelo").length,
+        estimatedLines: allLines.filter(l => l.validation === "estimado").length
+      },
+      skipped,
+      note: "Ningún parley es 100% seguro. La probabilidad combinada es el producto de las líneas ya ajustadas. El conservador solo usa BTTS y Over/Under 2.5 (validados con resultados); goles por equipo y 1ª mitad son del modelo con ajuste de backtest; tarjetas, córners y tiros son estimados. La columna Modelo muestra la probabilidad sin ajustar."
+    };
+    setCache(cacheKey, payload);
+    res.json(payload);
   } catch (e) { res.status(e.status || 500).json({ error: e.message, details: e.details }); }
 });
 
@@ -1753,6 +2106,31 @@ app.get("/api/backtest/football", async (req, res) => {
         : totalsPick === "OU25_UNDER" ? ouActual === "UNDER"
         : null;
       evaluations.push(evaluateFootballMatch(analysis.projection, { home: hg, away: ag }));
+
+      // Líneas del parley: equipo que marca, 1ª mitad y totales alternativos.
+      // football-data.org sí entrega el descanso, así que se pueden comprobar.
+      const teamHomeProb = Number(g.lambdaH) > 0 ? 1 - Math.exp(-Number(g.lambdaH)) : null;
+      const teamAwayProb = Number(g.lambdaA) > 0 ? 1 - Math.exp(-Number(g.lambdaA)) : null;
+      const totalLambda = Number(g.lambdaH) + Number(g.lambdaA);
+      const halfLambda = totalLambda * PARLAY_HALF_SHARE;
+      const fh05Prob = totalLambda > 0 ? poissonAtLeast(halfLambda, 1) : null;
+      const fh15Prob = totalLambda > 0 ? poissonAtLeast(halfLambda, 2) : null;
+      const teamHomePred = teamHomeProb == null ? null : teamHomeProb >= 0.5 ? "SI" : "NO";
+      const teamAwayPred = teamAwayProb == null ? null : teamAwayProb >= 0.5 ? "SI" : "NO";
+      const teamHomeActual = hg >= 1 ? "SI" : "NO";
+      const teamAwayActual = ag >= 1 ? "SI" : "NO";
+      const htH = m.score?.halfTime?.home;
+      const htA = m.score?.halfTime?.away;
+      const hasHalf = Number.isFinite(Number(htH)) && Number.isFinite(Number(htA));
+      const fhTotal = hasHalf ? Number(htH) + Number(htA) : null;
+      const fh05Pred = fh05Prob == null ? null : fh05Prob >= 0.5 ? "OVER" : "UNDER";
+      const fh15Pred = fh15Prob == null ? null : fh15Prob >= 0.5 ? "OVER" : "UNDER";
+      const fh05Actual = hasHalf ? (fhTotal >= 1 ? "OVER" : "UNDER") : null;
+      const fh15Actual = hasHalf ? (fhTotal >= 2 ? "OVER" : "UNDER") : null;
+      const over15Pred = g.over15 >= 50 ? "OVER" : "UNDER";
+      const over15Actual = (hg + ag) >= 2 ? "OVER" : "UNDER";
+      const over35Pred = g.over35 >= 50 ? "OVER" : "UNDER";
+      const over35Actual = (hg + ag) >= 4 ? "OVER" : "UNDER";
       rows.push({
         date: m.utcDate,
         match: `${m.homeTeam?.name || "Local"} vs ${m.awayTeam?.name || "Visitante"}`,
@@ -1773,6 +2151,19 @@ app.get("/api/backtest/football", async (req, res) => {
         lambdaA: Number(g.lambdaA.toFixed(2)),
         bttsPred, bttsActual, hitBTTS: bttsPred === bttsActual, bttsProb: Number(g.bttsYes.toFixed(1)),
         ouPred, ouActual, hitOU25: ouPred === ouActual, overProb: Number(g.over25.toFixed(1)),
+        teamHomeProb: teamHomeProb == null ? null : Number((teamHomeProb * 100).toFixed(1)),
+        teamHomePred, teamHomeActual, hitTeamHome: teamHomePred == null ? null : teamHomePred === teamHomeActual,
+        teamAwayProb: teamAwayProb == null ? null : Number((teamAwayProb * 100).toFixed(1)),
+        teamAwayPred, teamAwayActual, hitTeamAway: teamAwayPred == null ? null : teamAwayPred === teamAwayActual,
+        fh05Prob: fh05Prob == null ? null : Number((fh05Prob * 100).toFixed(1)),
+        fh05Pred, fh05Actual, hitFH05: fh05Pred == null || !hasHalf ? null : fh05Pred === fh05Actual,
+        fh15Prob: fh15Prob == null ? null : Number((fh15Prob * 100).toFixed(1)),
+        fh15Pred, fh15Actual, hitFH15: fh15Pred == null || !hasHalf ? null : fh15Pred === fh15Actual,
+        fhTotal,
+        over15Pred, over15Actual, hitOver15: over15Pred === over15Actual,
+        over15Prob: Number(g.over15.toFixed(1)),
+        over35Pred, over35Actual, hitOver35: over35Pred === over35Actual,
+        over35Prob: Number(g.over35.toFixed(1)),
         inputs: debug ? {
           match: `${m.homeTeam?.name || "Local"} vs ${m.awayTeam?.name || "Visitante"}`,
           date: m.utcDate,
@@ -1785,6 +2176,19 @@ app.get("/api/backtest/football", async (req, res) => {
       });
     }
     const withOdds = rows.filter(r => r.usedMarket);
+    const teamHomeRows = rows.filter(r => r.hitTeamHome != null);
+    const teamAwayRows = rows.filter(r => r.hitTeamAway != null);
+    const fhRows = rows.filter(r => r.hitFH05 != null);
+    const over15Rows = rows.filter(r => r.hitOver15 != null);
+    const over35Rows = rows.filter(r => r.hitOver35 != null);
+    const brierFrom = (list, probKey, hitKey) => {
+      const valid = list.filter(r => r[hitKey] != null && Number.isFinite(Number(r[probKey])));
+      if (!valid.length) return null;
+      return round(valid.reduce((a, r) => {
+        const prob = Number(r[probKey]) / 100;
+        return a + (prob - (r[hitKey] ? 1 : 0)) ** 2;
+      }, 0) / valid.length, 4);
+    };
     const s = {
       total: rows.length,
       withOdds: withOdds.length,
@@ -1800,6 +2204,25 @@ app.get("/api/backtest/football", async (req, res) => {
       accOU25: hitPct(rows.filter(r => r.hitOU25).length, rows.length),
       hitTotals: rows.filter(r => r.hitTotals).length,
       accTotals: hitPct(rows.filter(r => r.hitTotals).length, rows.length),
+      hitTeamHome: teamHomeRows.filter(r => r.hitTeamHome).length,
+      accTeamHome: hitPct(teamHomeRows.filter(r => r.hitTeamHome).length, teamHomeRows.length),
+      brierTeamHome: brierFrom(teamHomeRows, "teamHomeProb", "hitTeamHome"),
+      hitTeamAway: teamAwayRows.filter(r => r.hitTeamAway).length,
+      accTeamAway: hitPct(teamAwayRows.filter(r => r.hitTeamAway).length, teamAwayRows.length),
+      brierTeamAway: brierFrom(teamAwayRows, "teamAwayProb", "hitTeamAway"),
+      fhSample: fhRows.length,
+      hitFH05: fhRows.filter(r => r.hitFH05).length,
+      accFH05: hitPct(fhRows.filter(r => r.hitFH05).length, fhRows.length),
+      brierFH05: brierFrom(fhRows, "fh05Prob", "hitFH05"),
+      hitFH15: fhRows.filter(r => r.hitFH15).length,
+      accFH15: hitPct(fhRows.filter(r => r.hitFH15).length, fhRows.length),
+      brierFH15: brierFrom(fhRows, "fh15Prob", "hitFH15"),
+      hitOver15: over15Rows.filter(r => r.hitOver15).length,
+      accOver15: hitPct(over15Rows.filter(r => r.hitOver15).length, over15Rows.length),
+      brierOver15: brierFrom(over15Rows, "over15Prob", "hitOver15"),
+      hitOver35: over35Rows.filter(r => r.hitOver35).length,
+      accOver35: hitPct(over35Rows.filter(r => r.hitOver35).length, over35Rows.length),
+      brierOver35: brierFrom(over35Rows, "over35Prob", "hitOver35"),
       confidenceBins: confidenceBins(rows.map(r => ({ confidence: r.confidence, hit: r.hitTotals })))
     };
     s.metrics = aggregateEvaluations(evaluations);

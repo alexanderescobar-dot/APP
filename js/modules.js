@@ -412,6 +412,105 @@
     }
   }
 
+  function parlayRow(l, includeFamily){
+    var tr = document.createElement("tr");
+    addCell(tr, l.match || "-");
+    if (includeFamily) addCell(tr, l.family || "-");
+    addCell(tr, l.market || "-");
+    addCell(tr, l.probability == null ? "-" : fmt(l.probability, 1) + "%");
+    addCell(tr, l.modelProbability == null ? "-" : fmt(l.modelProbability, 1) + "%");
+    var conf = document.createElement("td");
+    conf.textContent = (l.label || "-") + " (" + fmt(l.confidence, 1) + ")";
+    tr.appendChild(conf);
+    var val = document.createElement("td");
+    val.textContent = l.validationLabel || l.validation || "-";
+    val.title = l.note || "";
+    tr.appendChild(val);
+    return tr;
+  }
+
+  function parlayLegRow(l){
+    var tr = document.createElement("tr");
+    addCell(tr, l.match || "-");
+    addCell(tr, l.market || "-");
+    addCell(tr, l.pick || "-");
+    addCell(tr, l.probability == null ? "-" : fmt(l.probability, 1) + "%");
+    addCell(tr, l.modelProbability == null ? "-" : fmt(l.modelProbability, 1) + "%");
+    addCell(tr, l.joint == null ? "-" : fmt(l.joint, 1) + "%");
+    addCell(tr, (l.label || "-") + " (" + fmt(l.confidence, 1) + ")");
+    var val = document.createElement("td");
+    val.textContent = l.validationLabel || l.validation || "-";
+    val.title = l.note || "";
+    tr.appendChild(val);
+    return tr;
+  }
+
+  function renderParlayTier(container, title, tier, note){
+    if (!tier || !tier.legs || !tier.legs.length){
+      var empty = document.createElement("p");
+      empty.className = "hint";
+      empty.textContent = title + ": " + ((tier && tier.note) || "sin líneas suficientes.");
+      container.appendChild(empty);
+      return;
+    }
+    var wrap = document.createElement("div");
+    wrap.className = "table-wrap";
+    var h = document.createElement("h3");
+    h.textContent = title + " · " + fmt(tier.probability, 1) + "% (" + (tier.label || "-") + ")";
+    wrap.appendChild(h);
+
+    var table = document.createElement("table");
+    var thead = document.createElement("thead");
+    thead.innerHTML = "<tr><th>Partido</th><th>Mercado</th><th>Pick</th><th>Prob.</th><th>Modelo</th><th>Acumulado</th><th>Confianza</th><th>Validación</th></tr>";
+    table.appendChild(thead);
+    var tbody = document.createElement("tbody");
+    tier.legs.forEach(function(l){ tbody.appendChild(parlayLegRow(l)); });
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+
+    var p = document.createElement("p");
+    p.className = "hint";
+    p.textContent = note;
+    wrap.appendChild(p);
+    container.appendChild(wrap);
+  }
+
+  async function runParlay(){
+    setStatus("bt-parlay-status", "Analizando partidos y líneas del día...");
+    try {
+      var daysSel = el("bt-parlay-days");
+      var days = daysSel ? daysSel.value : "2";
+      var data = await fetchJson("/api/parlay/football?days=" + encodeURIComponent(days));
+      var s = data.summary || {};
+      var box = el("bt-parlay-summary"); box.innerHTML = "";
+      addProb(box, "Partidos", s.matches == null ? 0 : s.matches, "");
+      addProb(box, "Líneas", s.lines == null ? 0 : s.lines, "");
+      addProb(box, "Validadas", s.validatedLines == null ? 0 : s.validatedLines, "");
+      var p = data.parlay || {};
+      addProb(box, "Parley", p.legs ? p.legs.length : 0, " líneas");
+      addProb(box, "Prob. combinada", p.probability == null ? "-" : fmt(p.probability, 1), p.probability == null ? "" : "%");
+      box.hidden = false;
+
+      var tiers = el("bt-parlay-tiers"); tiers.innerHTML = "";
+      renderParlayTier(tiers, "Parley recomendado · validado + modelo", data.parlay,
+        "Prioriza las líneas con mayor probabilidad ajustada. Solo BTTS y O/U 2.5 tienen backtest directo; las demás se ajustan con el backtest. La columna Prob. ya está ajustada; Modelo es el valor crudo. Cada línea extra reduce la probabilidad final.");
+      renderParlayTier(tiers, "Parley conservador · solo mercados validados", data.conservative,
+        "Solo BTTS y Over/Under 2.5, los dos mercados comprobados con resultados históricos. Menos líneas, pero es la opción con respaldo real.");
+      renderParlayTier(tiers, "Parley ampliado · incluye estimados", data.extended,
+        "Toma un mercado por familia: goles, equipo que marca, 1ª mitad, tarjetas, córners y tiros. Las líneas estimadas son promedios de la competición sin datos reales de esos eventos, así que la probabilidad es orientativa.");
+
+      var linesBody = el("bt-parlay-lines"); linesBody.innerHTML = "";
+      (data.lines || []).slice(0, 80).forEach(function(l){ linesBody.appendChild(parlayRow(l, true)); });
+      el("bt-parlay-lines-wrap").hidden = false;
+      el("bt-parlay-note").textContent = data.note || "";
+      setStatus("bt-parlay-status", s.matches
+        ? ("Listo: " + s.matches + " partidos y " + s.lines + " líneas.")
+        : "No hay partidos próximos en las competiciones disponibles.");
+    } catch(e){
+      setStatus("bt-parlay-status", "Error: " + e.message, true);
+    }
+  }
+
   async function runConfidenceValidation(){
     var sport = el("bt-sport").value;
     var comp = sport === "nba" ? "NBA" : el("bt-competition").value;
@@ -459,7 +558,13 @@
           : monotonic
             ? "En esta muestra las bandas altas rinden igual o mejor que las bajas."
             : "En esta muestra hay una banda que no sigue el orden esperado; conviene tomar el termómetro con cautela.") +
-        " Diferencia vs media = puntos porcentuales sobre el acierto global.";
+        " Diferencia vs media = puntos porcentuales sobre el acierto global." +
+        (sport !== "nba" && s.accTeamHome != null
+          ? " Backtest de líneas del parley: local marca " + fmt(s.accTeamHome, 1) + "%, visitante marca " +
+            fmt(s.accTeamAway, 1) + "%, 1ª mitad +0.5 " + fmt(s.accFH05, 1) + "% (" + s.fhSample +
+            " partidos), 1ª mitad +1.5 " + fmt(s.accFH15, 1) + "%, +1.5 goles " + fmt(s.accOver15, 1) +
+            "%, +3.5 goles " + fmt(s.accOver35, 1) + "%."
+          : "");
       setStatus("bt-confidence-status", "Listo: " + cases + " casos evaluados en " + (s.total != null ? s.total : "-") + " partidos.");
     } catch(e){
       setStatus("bt-confidence-status", "Error: " + e.message, true);
@@ -468,6 +573,8 @@
 
   el("bt-confidence-btn").addEventListener("click", runConfidenceValidation);
   el("bt-players-btn").addEventListener("click", runPlayerBacktest);
+  var parlayBtn = el("bt-parlay-btn");
+  if (parlayBtn) parlayBtn.addEventListener("click", runParlay);
 
   var upcomingLoaded = false;
   var upcomingLoading = false;

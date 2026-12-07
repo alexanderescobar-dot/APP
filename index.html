@@ -306,6 +306,34 @@
       </div>
     </section>
 
+    <section class="card" id="bt-parlay-card">
+      <h2>Parley del día</h2>
+      <p class="hint">Arma un parley con las líneas más probables de los próximos partidos. Solo <strong>BTTS</strong> y <strong>Over/Under 2.5</strong> están validados con resultados; goles por equipo y 1ª mitad son del modelo (con ajuste por backtest); tarjetas, tiros y córners son estimaciones. <strong>Ningún parley es 100% seguro.</strong> <em>Prob.</em> es la probabilidad ajustada; <em>Modelo</em> es la probabilidad cruda del modelo.</p>
+      <div class="actions">
+        <button type="button" id="bt-parlay-btn">Armar parley del día</button>
+        <label for="bt-parlay-days" class="inline-label">Ventana</label>
+        <select id="bt-parlay-days">
+          <option value="1">Hoy</option>
+          <option value="2" selected>Hoy y mañana</option>
+          <option value="3">Próximos 3 días</option>
+        </select>
+        <span id="bt-parlay-status" class="status"></span>
+      </div>
+      <div id="bt-parlay-summary" class="probability" hidden></div>
+
+      <div id="bt-parlay-tiers"></div>
+
+      <div class="table-wrap" id="bt-parlay-lines-wrap" hidden>
+        <h3>Todas las líneas del día</h3>
+        <table>
+          <thead><tr><th>Partido</th><th>Familia</th><th>Mercado</th><th>Prob.</th><th>Modelo</th><th>Confianza</th><th>Validación</th></tr></thead>
+          <tbody id="bt-parlay-lines"></tbody>
+        </table>
+      </div>
+
+      <p id="bt-parlay-note" class="hint"></p>
+    </section>
+
     <section class="card" id="bt-confidence-card">
       <h2>Validación del termómetro de confianza</h2>
       <p class="hint">Comprueba con partidos ya jugados si las bandas del termómetro aciertan lo que anuncian. En fútbol evalúa el pick de ambos marcan (BTTS); en NBA evalúa el ganador del juego.</p>
