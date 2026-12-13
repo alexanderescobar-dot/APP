@@ -190,7 +190,7 @@ function parseCsv(text, division) {
 }
 
 async function fetchText(url) {
-  const res = await fetch(url);
+  const res = await fetch(url, { signal: AbortSignal.timeout(20000) });
   if (!res.ok) throw new Error(`football-data.co.uk ${res.status}`);
   return res.text();
 }

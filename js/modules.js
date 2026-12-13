@@ -575,7 +575,7 @@
       renderParlayTier(tiers, "Parley recomendado", data.parlay,
         "Las líneas más probables entre mercados validados y de modelo. Cada línea extra baja el porcentaje final.");
       renderParlayTier(tiers, "Parley conservador", data.conservative,
-        "Solo BTTS y Over/Under 2.5, los únicos con backtest directo.");
+        "Solo BTTS y O/U 2.5, los mercados base con validación histórica.");
       renderParlayTier(tiers, "Parley ampliado", data.extended,
         "Incluye una línea estimada por familia. Es el más riesgoso.");
 

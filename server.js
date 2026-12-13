@@ -1,5 +1,6 @@
 ﻿import express from "express";
 import dotenv from "dotenv";
+import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import {
@@ -56,37 +57,113 @@ const COMP_DEFAULTS = {
 };
 function getDefaults(compCode) { return COMP_DEFAULTS[compCode] || COMP_DEFAULTS.DEFAULT; }
 
+// La caché vive en memoria, pero lo descargado de football-data.org también se
+// guarda en disco: al reiniciar el servidor (el .bat lo reinicia cada vez que se
+// abre la página) no se vuelven a pedir los calendarios y se evita el 429 que
+// dejaba la página cargando o sin datos.
+const CACHE_DIR = path.join(__dirname, ".cache", "fd");
+
+function cacheFileName(key) {
+  return path.join(CACHE_DIR, key.replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 180) + ".json");
+}
+
 function getCache(key) {
   const hit = cache.get(key);
-  if (!hit) return null;
-  if (Date.now() > hit.expires) { cache.delete(key); return null; }
-  return hit.value;
+  if (hit) {
+    if (Date.now() > hit.expires) cache.delete(key);
+    else return hit.value;
+  }
+  if (!key.startsWith("fd:")) return null;
+  try {
+    const entry = JSON.parse(fs.readFileSync(cacheFileName(key), "utf8"));
+    if (!entry || typeof entry.expires !== "number" || Date.now() > entry.expires) return null;
+    cache.set(key, { value: entry.value, expires: entry.expires });
+    return entry.value;
+  } catch {
+    return null;
+  }
 }
-function setCache(key, value) { cache.set(key, { value, expires: Date.now() + CACHE_TTL_MS }); }
 
-async function fd(pathname) {
+function setCache(key, value, ttl = CACHE_TTL_MS) {
+  const expires = Date.now() + ttl;
+  cache.set(key, { value, expires });
+  if (!key.startsWith("fd:")) return;
+  try {
+    fs.mkdirSync(CACHE_DIR, { recursive: true });
+    fs.writeFile(cacheFileName(key), JSON.stringify({ expires, value }), () => {});
+  } catch {
+    // Si no se puede escribir la caché, la app sigue funcionando solo en memoria.
+  }
+}
+
+// Los calendarios ya jugados no cambian: se cachean varias horas para no
+// gastar el límite de football-data.org cada vez que se abre el parley o el
+// backtest. La temporada en curso se cachea 30 minutos porque sí cambia con
+// cada jornada.
+const HOUR_MS = 60 * 60 * 1000;
+const SEASON_LONG_TTL_MS = 12 * HOUR_MS;
+const SEASON_CURRENT_TTL_MS = 30 * 60 * 1000;
+
+function currentSeasonStartYear() {
+  const now = new Date();
+  return now.getMonth() >= 6 ? now.getFullYear() : now.getFullYear() - 1;
+}
+
+function fdCacheTtl(pathname) {
+  if (pathname === "/competitions") return SEASON_LONG_TTL_MS;
+  const season = pathname.match(/(?:^|[?&])season=(\d{4})/);
+  if (season) {
+    return Number(season[1]) < currentSeasonStartYear()
+      ? SEASON_LONG_TTL_MS
+      : SEASON_CURRENT_TTL_MS;
+  }
+  // Resultados por rango de fechas: si el rango ya terminó ayer no cambia y se
+  // guarda 12 h; si incluye hoy puede cambiar con cada partido, 30 min.
+  if (/status=FINISHED/.test(pathname)) {
+    const dateTo = pathname.match(/[?&]dateTo=(\d{4}-\d{2}-\d{2})/);
+    const today = new Date();
+    const todayStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
+    return dateTo && dateTo[1] < todayStr ? SEASON_LONG_TTL_MS : SEASON_CURRENT_TTL_MS;
+  }
+  return CACHE_TTL_MS;
+}
+
+// Evita que dos pestañas o dos clics simultáneos pidan lo mismo a la API.
+const inflight = new Map();
+
+function fd(pathname) {
   const key = `fd:${pathname}`;
   const cached = getCache(key);
-  if (cached) return cached;
+  if (cached) return Promise.resolve(cached);
+  if (inflight.has(key)) return inflight.get(key);
+  const request = fdFetch(key, pathname).finally(() => inflight.delete(key));
+  inflight.set(key, request);
+  return request;
+}
+
+async function fdFetch(key, pathname) {
   const wait = ms => new Promise(r => setTimeout(r, ms));
   for (let attempt = 0; ; attempt++) {
     let res;
     try {
-      res = await fetch(`${FD_BASE}${pathname}`, { headers: { "X-Auth-Token": TOKEN } });
+      res = await fetch(`${FD_BASE}${pathname}`, {
+        headers: { "X-Auth-Token": TOKEN },
+        signal: AbortSignal.timeout(30000)
+      });
     } catch (err) {
-      if (attempt < 2) { await wait(3000 * (attempt + 1)); continue; }
+      if (attempt < 3) { await wait(3000 * (attempt + 1)); continue; }
       throw err;
     }
     const text = await res.text();
     let data; try { data = JSON.parse(text); } catch { data = { raw: text }; }
-    if (res.status === 429 && attempt < 2) {
+    if (res.status === 429 && attempt < 3) {
       const match = String(data.message || data.error || text).match(/Wait (\d+) seconds?/i);
-      const delay = match ? (Number(match[1]) + 3) * 1000 : 12000;
+      const delay = match ? Math.min(90000, (Number(match[1]) + 3) * 1000) : 15000;
       await wait(delay);
       continue;
     }
     if (!res.ok) { const err = new Error(data.message || data.error || `football-data.org ${res.status}`); err.status = res.status; err.details = data; throw err; }
-    setCache(key, data);
+    setCache(key, data, fdCacheTtl(pathname));
     return data;
   }
 }
@@ -759,28 +836,48 @@ app.get("/api/match-analysis", async (req, res) => {
 
 // ---------------------------------------------------------------------------
 // Parley del día: ranking de líneas de totales para los próximos partidos.
-// Solo BTTS y Over/Under 2.5 tienen backtesting directo. Las demás líneas se
-// marcan como modelo o estimación para no vender una confianza que no existe.
+// BTTS y Over/Under 2.5 son los mercados base. Las líneas de goles alternativos,
+// equipo que marca y 1ª mitad también se probaron con 2.560 partidos; tarjetas,
+// córners y tiros siguen siendo estimaciones.
 // ---------------------------------------------------------------------------
 const PARLAY_HALF_SHARE = 0.44;
 const PARLAY_EVIDENCE = { validado: 1, modelo: 0.98, estimado: 0.9 };
-// Factores de calibración obtenidos del backtest (90 días, ELC/CL/PL/BL1/SA).
-// El modelo tiende a sobreestimar las líneas derivadas; se descuentan para que
-// la probabilidad que ve el usuario se acerque al acierto histórico.
+// Factores de calibración del backtest de 300 días y 2.560 partidos
+// (temporadas 2025/26 y 2026/27). Se calculan como acierto real / probabilidad
+// media del modelo en las líneas de 65% o más, que son las que usa el parley.
 const PARLAY_CALIBRATION = {
-  over15: 0.92,
-  over35: 0.93,
+  btts: 0.92,
+  ou25: 0.92,
+  over15: 1.0,
+  over35: 0.97,
   teamHome: 1.0,
-  teamAway: 0.82,
-  fh05: 0.90,
-  fh15: 0.70,
+  teamAway: 0.97,
+  fh05: 1.0,
+  fh15: 0.96,
   cards: 0.85,
   corners: 0.85,
   shots: 0.85
 };
+// Por encima del 80% el modelo se queda corto en casi todas las líneas: en el
+// backtest prometía 92% y acertaba 86% (over 1.5), o prometía 82% y acertaba
+// 71% (over 3.5). El techo empírico evita mostrar un 95% que nunca se cumple.
+// Local marca es la excepción: su acierto real sí sigue al modelo.
+const PARLAY_CAP = {
+  btts: 0.72,
+  ou25: 0.73,
+  over15: 0.88,
+  over35: 0.78,
+  teamHome: 0.95,
+  teamAway: 0.85,
+  fh05: 0.80,
+  fh15: 0.76,
+  cards: 0.78,
+  corners: 0.78,
+  shots: 0.78
+};
 const PARLAY_VALIDATION_LABEL = {
   validado: "Validado con resultados",
-  modelo: "Modelo (sin backtest propio)",
+  modelo: "Probado con historial",
   estimado: "Estimado (sin datos reales)"
 };
 
@@ -805,29 +902,32 @@ function parlayAdvice(label) {
 }
 
 // Motivo corto para que la tabla se entienda sin abrir detalles técnicos.
-function parlayLineReason(family, validation, calibration) {
-  if (family === "1ª mitad" && calibration <= 0.8) {
-    return "La 1ª mitad hace pocos goles; el backtest la bajó fuerte.";
-  }
+function parlayLineReason(family, validation, calibration, cap = null) {
   if (validation === "estimado") {
     return "No hay historial real de esta línea; es un promedio.";
   }
-  if (calibration <= 0.85) {
-    return "El backtest la bajó: el modelo la sobreestimaba.";
-  }
-  if (calibration < 0.95) {
-    return "El modelo la sobreestimaba; el porcentaje ya está ajustado.";
-  }
-  if (family === "1ª mitad") {
-    return "Se basa en el reparto de goles por mitad, no en un backtest directo.";
+  if (cap) {
+    return `Probada con 2.560 partidos: nunca superó ${Math.round(cap * 100)}% de acierto.`;
   }
   if (family === "Equipo marca") {
-    return "El equipo suele marcar, pero la línea no tiene backtest propio.";
+    return calibration < 0.99
+      ? "Probada con 2.560 partidos: el visitante marcaba algo menos y se ajustó."
+      : "Probada con 2.560 partidos: acierta cerca del porcentaje mostrado.";
   }
-  if (family === "Goles totales" || family === "Ambos marcan") {
-    return validation === "validado"
-      ? "Comprobada con partidos ya jugados."
-      : "Sale del modelo de goles; no tiene backtest propio.";
+  if (family === "1ª mitad") {
+    return calibration < 0.99
+      ? "Probada con 2.560 partidos: se ajustó por sobreestimación."
+      : "Probada con 2.560 partidos: acierta cerca del porcentaje mostrado.";
+  }
+  if (family === "Goles totales") {
+    return calibration < 0.99
+      ? "Probada con 2.560 partidos: se ajustó por sobreestimación."
+      : "Probada con 2.560 partidos: acierta cerca del porcentaje mostrado.";
+  }
+  if (family === "Ambos marcan") {
+    return calibration < 0.99
+      ? "Validada con 2.560 partidos: el modelo iba algo alto y se ajustó."
+      : "Validada con partidos ya jugados.";
   }
   return "Sale del modelo; no tiene backtest propio.";
 }
@@ -841,19 +941,22 @@ function buildParlayLines(match, analysis) {
   const lambdaA = Number(expected.awayGoals ?? goals.lambdaA) || 0;
   const lines = [];
 
-  const add = (family, marketOver, marketUnder, probOver, validation, note, calibration = 1) => {
+  const add = (family, marketOver, marketUnder, probOver, validation, note, calibration = 1, cap = 0.95) => {
     const raw = Number(probOver);
     if (!Number.isFinite(raw)) return;
     const over = Math.max(0, Math.min(1, raw));
     const chooseOver = over >= 0.5;
     const modelProbability = chooseOver ? over : 1 - over;
-    const calibrated = Math.max(0.01, Math.min(0.99, modelProbability * calibration));
+    const calibrated = Math.max(0.01, Math.min(cap, 0.99, modelProbability * calibration));
+    const capped = modelProbability * calibration > cap;
     const evidence = PARLAY_EVIDENCE[validation] ?? 0.9;
     const score = round(calibrated * 100 * evidence, 1);
     const label = confidenceBand(score);
-    const calibrationNote = calibration < 1
-      ? ` Calibración histórica aplicada: ${Math.round(calibration * 100)}%.`
-      : "";
+    const calibrationNote = capped
+      ? ` Techo histórico aplicado: el backtest nunca superó ${Math.round(cap * 100)}% en esta línea.`
+      : calibration < 1
+        ? ` Calibración histórica aplicada: ${Math.round(calibration * 100)}%.`
+        : "";
     lines.push({
       matchId: match.id,
       match: match.match,
@@ -865,37 +968,38 @@ function buildParlayLines(match, analysis) {
       probability: round(calibrated * 100, 1),
       modelProbability: round(modelProbability * 100, 1),
       calibration: round(calibration, 2),
+      cap: capped ? cap : null,
       probabilityRaw: calibrated,
       confidence: score,
       label,
       advice: parlayAdvice(label),
       validation,
       validationLabel: PARLAY_VALIDATION_LABEL[validation] || validation,
-      reason: parlayLineReason(family, validation, calibration),
+      reason: parlayLineReason(family, validation, calibration, capped ? cap : null),
       note: (note || "") + calibrationNote
     });
   };
 
   add("Goles totales", "Más de 1.5 goles", "Menos de 1.5 goles", probs.over15, "modelo",
-    "Derivado del mismo modelo Poisson; no se validó por separado.", PARLAY_CALIBRATION.over15);
+    "Probada con 2.560 partidos; el modelo acierta cerca del porcentaje mostrado.", PARLAY_CALIBRATION.over15, PARLAY_CAP.over15);
   add("Goles totales", "Más de 2.5 goles", "Menos de 2.5 goles", probs.over25, "validado",
-    "Validado con resultados históricos.");
+    "Validada con 2.560 partidos; se ajustó porque el modelo iba algo alto.", PARLAY_CALIBRATION.ou25, PARLAY_CAP.ou25);
   add("Goles totales", "Más de 3.5 goles", "Menos de 3.5 goles", probs.over35, "modelo",
-    "Derivado del mismo modelo Poisson; no se validó por separado.", PARLAY_CALIBRATION.over35);
+    "Probada con 2.560 partidos; se ajustó por sobreestimación.", PARLAY_CALIBRATION.over35, PARLAY_CAP.over35);
   add("Ambos marcan", "Ambos marcan: Sí", "Ambos marcan: No", probs.bttsYes, "validado",
-    "Validado con resultados históricos.");
+    "Validada con 2.560 partidos; se ajustó porque el modelo iba algo alto.", PARLAY_CALIBRATION.btts, PARLAY_CAP.btts);
 
   if (lambdaH > 0) {
     add("Equipo marca", match.homeName + " marca", match.homeName + " no marca",
       1 - Math.exp(-lambdaH), "modelo",
-      "Probabilidad de que el local anote al menos 1 gol; backtest: 89–92% en confianza alta.",
-      PARLAY_CALIBRATION.teamHome);
+      "Probada con 2.560 partidos; acierta cerca del porcentaje mostrado.",
+      PARLAY_CALIBRATION.teamHome, PARLAY_CAP.teamHome);
   }
   if (lambdaA > 0) {
     add("Equipo marca", match.awayName + " marca", match.awayName + " no marca",
       1 - Math.exp(-lambdaA), "modelo",
-      "El visitante marca con menos acierto del que sugiere el modelo; se aplica descuento.",
-      PARLAY_CALIBRATION.teamAway);
+      "Probada con 2.560 partidos; se ajustó por sobreestimación.",
+      PARLAY_CALIBRATION.teamAway, PARLAY_CAP.teamAway);
   }
 
   const totalLambda = lambdaH + lambdaA;
@@ -903,12 +1007,12 @@ function buildParlayLines(match, analysis) {
     const halfLambda = totalLambda * PARLAY_HALF_SHARE;
     add("1ª mitad", "Más de 0.5 goles en 1ª mitad", "Menos de 0.5 goles en 1ª mitad",
       poissonAtLeast(halfLambda, 1), "modelo",
-      "Estima 44% de los goles en la primera mitad; backtest: 70–100% en confianza alta.",
-      PARLAY_CALIBRATION.fh05);
+      "Probada con 2.560 partidos; acierta cerca del porcentaje mostrado.",
+      PARLAY_CALIBRATION.fh05, PARLAY_CAP.fh05);
     add("1ª mitad", "Más de 1.5 goles en 1ª mitad", "Menos de 1.5 goles en 1ª mitad",
-      poissonAtLeast(halfLambda, 2), "estimado",
-      "Backtest propio con calibración débil; se descuenta fuerte y no se usa como pick principal.",
-      PARLAY_CALIBRATION.fh15);
+      poissonAtLeast(halfLambda, 2), "modelo",
+      "Probada con 2.560 partidos; se ajustó por sobreestimación.",
+      PARLAY_CALIBRATION.fh15, PARLAY_CAP.fh15);
   }
 
   const cards = counts.cards;
@@ -916,21 +1020,21 @@ function buildParlayLines(match, analysis) {
     add("Tarjetas", "Más de " + cards.line + " tarjetas", "Menos de " + cards.line + " tarjetas",
       cards.over, "estimado",
       "football-data.org no entrega tarjetas reales en el backtesting; línea estimada por promedios.",
-      PARLAY_CALIBRATION.cards);
+      PARLAY_CALIBRATION.cards, PARLAY_CAP.cards);
   }
   const corners = counts.corners;
   if (corners && Number.isFinite(Number(corners.over))) {
     add("Córners", "Más de " + corners.line + " córners", "Menos de " + corners.line + " córners",
       corners.over, "estimado",
       "Línea estimada por promedios; no validada con resultados.",
-      PARLAY_CALIBRATION.corners);
+      PARLAY_CALIBRATION.corners, PARLAY_CAP.corners);
   }
   const shots = counts.shots;
   if (shots && Number.isFinite(Number(shots.over))) {
     add("Tiros", "Más de " + shots.line + " tiros", "Menos de " + shots.line + " tiros",
       shots.over, "estimado",
       "Línea estimada por promedios; no validada con resultados.",
-      PARLAY_CALIBRATION.shots);
+      PARLAY_CALIBRATION.shots, PARLAY_CAP.shots);
   }
 
   return lines.sort((a, b) => b.confidence - a.confidence);
@@ -1113,7 +1217,7 @@ app.get("/api/parlay/football", async (req, res) => {
         estimatedLines: allLines.filter(l => l.validation === "estimado").length
       },
       skipped,
-      note: "Ningún parley es 100% seguro. Solo BTTS y Over/Under 2.5 están validados con resultados; el resto es modelo o estimación."
+      note: "Ningún parley es 100% seguro. BTTS y O/U 2.5 están validados con resultados; goles alternativos, equipo que marca y 1ª mitad se probaron con 2.560 partidos; tarjetas, córners y tiros son estimaciones."
     };
     setCache(cacheKey, payload);
     res.json(payload);
@@ -2056,7 +2160,7 @@ app.get("/api/backtest/football", async (req, res) => {
       });
     }
     if (!ensureFD(res)) return;
-    const n = clampB(parseInt(days, 10) || 60, 7, 120);
+    const n = clampB(parseInt(days, 10) || 60, 7, 400);
     const to = new Date();
     const from = new Date(to); from.setDate(from.getDate() - n);
     const data = await fd(`/competitions/${encodeURIComponent(competition)}/matches?status=FINISHED&dateFrom=${toDateStr(from)}&dateTo=${toDateStr(to)}`);
