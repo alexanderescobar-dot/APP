@@ -17,6 +17,12 @@ if not exist ".env" (
   notepad .env
 )
 echo Iniciando servidor FutbolStats...
+powershell -NoProfile -Command "if (Get-NetTCPConnection -LocalPort 3002 -State Listen -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }" >nul 2>nul
+if not errorlevel 1 (
+  echo El servidor ya esta corriendo. Abriendo la pagina...
+  start "" "http://localhost:3002"
+  exit /b 0
+)
 start "FutbolStats Server" cmd /k "cd /d ""%~dp0"" && npm.cmd start"
 echo Esperando servidor...
 timeout /t 3 /nobreak >nul

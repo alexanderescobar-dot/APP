@@ -132,7 +132,14 @@
 
   function setStatus(msg, err){ var el=document.getElementById("nba-status"); el.textContent=msg||""; el.className="status"+(err?" error":""); }
   async function fetchJson(url, options){
-    var res; try { res = await fetch(API_BASE + url, options); } catch(e){ throw new Error("No se pudo conectar al servidor local. Inicia FutbolStats.bat o npm.cmd start."); }
+    var opts = options || {};
+    if(!opts.signal && window.AbortSignal && AbortSignal.timeout) opts = Object.assign({}, opts, { signal: AbortSignal.timeout(150000) });
+    var res;
+    try { res = await fetch(API_BASE + url, opts); }
+    catch(e){
+      if(e && (e.name === "TimeoutError" || e.name === "AbortError")) throw new Error("El servidor tardó demasiado. Vuelve a intentarlo en unos segundos.");
+      throw new Error("No se pudo conectar al servidor local. Inicia FutbolStats.bat o npm.cmd start.");
+    }
     var data = await res.json().catch(function(){return {};});
     if(!res.ok) throw new Error(data.error || ("Error HTTP "+res.status));
     return data;
@@ -221,9 +228,6 @@
 
     var fav = homeWin>=awayWin ? a.name : b.name;
     renderHighlights(projection.highlights);
-    if (window.ConfidenceThermometer && projection.confidence) {
-      window.ConfidenceThermometer.show(projection.confidence, { title: "NBA · Ganador" });
-    }
     renderPlayers(currentPlayers);
     var warn = (projection.warnings || []).length ? " Avisos: " + projection.warnings.join(" ") : "";
     document.getElementById("nba-summary-text").textContent =

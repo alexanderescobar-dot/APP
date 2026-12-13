@@ -243,13 +243,6 @@ function renderAnalysis(a, b, analysis, matchInfo) {
     : null;
   renderHighlights("highlights", analysis.highlights, likelyNote);
 
-  if (window.ConfidenceThermometer && analysis.confidence) {
-    window.ConfidenceThermometer.show(analysis.confidence, {
-      title: "Fútbol · Ambos marcan",
-      note: "Mide la confianza del pick de BTTS (Sí/No). Úsalo como filtro, no como garantía."
-    });
-  }
-
   document.getElementById("summary-text").textContent = buildSummary(a, b, analysis, matchInfo);
   document.getElementById("results").hidden = false;
 }
@@ -328,10 +321,15 @@ function setStatus(msg, isError) {
 }
 
 async function fetchJson(url, options) {
+  var opts = options || {};
+  if (!opts.signal && window.AbortSignal && AbortSignal.timeout) opts = Object.assign({}, opts, { signal: AbortSignal.timeout(150000) });
   var res;
   try {
-    res = await fetch(API_BASE + url, options);
+    res = await fetch(API_BASE + url, opts);
   } catch (e) {
+    if (e && (e.name === "TimeoutError" || e.name === "AbortError")) {
+      throw new Error("El servidor tardó demasiado. Vuelve a intentarlo en unos segundos.");
+    }
     throw new Error("No se pudo conectar al servidor local. Abre 'Iniciar FutbolStats.bat' o ejecuta 'npm.cmd start' en la carpeta APP.");
   }
   var data = await res.json().catch(function(){ return {}; });

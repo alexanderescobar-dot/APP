@@ -57,31 +57,61 @@ const COMP_DEFAULTS = {
 };
 function getDefaults(compCode) { return COMP_DEFAULTS[compCode] || COMP_DEFAULTS.DEFAULT; }
 
+// Solo competiciones con datos reales y verificados en football-data.org.
+// Se dejaron fuera LIGAPRO (API-Football suspendida), EC y WC (sin partidos
+// en el rango actual), para no ofrecer ligas que devuelven cero resultados.
+const SUPPORTED_COMPETITIONS = new Set(["PL", "PD", "SA", "BL1", "CL", "ELC", "FL1", "DED", "PPL", "BSA"]);
+
 // La caché vive en memoria, pero lo descargado de football-data.org también se
 // guarda en disco: al reiniciar el servidor (el .bat lo reinicia cada vez que se
 // abre la página) no se vuelven a pedir los calendarios y se evita el 429 que
 // dejaba la página cargando o sin datos.
 const CACHE_DIR = path.join(__dirname, ".cache", "fd");
+// Nombres de respaldo: si la API no responde, el selector de ligas igual carga.
+const COMPETITION_INFO = {
+  PL: { name: "Premier League", area: "England" },
+  PD: { name: "Primera Division", area: "Spain" },
+  SA: { name: "Serie A", area: "Italy" },
+  BL1: { name: "Bundesliga", area: "Germany" },
+  CL: { name: "UEFA Champions League", area: "Europe" },
+  ELC: { name: "Championship", area: "England" },
+  FL1: { name: "Ligue 1", area: "France" },
+  DED: { name: "Eredivisie", area: "Netherlands" },
+  PPL: { name: "Primeira Liga", area: "Portugal" },
+  BSA: { name: "Campeonato Brasileiro Série A", area: "Brazil" }
+};
 
 function cacheFileName(key) {
   return path.join(CACHE_DIR, key.replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 180) + ".json");
 }
 
-function getCache(key) {
-  const hit = cache.get(key);
-  if (hit) {
-    if (Date.now() > hit.expires) cache.delete(key);
-    else return hit.value;
-  }
-  if (!key.startsWith("fd:")) return null;
+function readDiskCache(key) {
   try {
     const entry = JSON.parse(fs.readFileSync(cacheFileName(key), "utf8"));
-    if (!entry || typeof entry.expires !== "number" || Date.now() > entry.expires) return null;
-    cache.set(key, { value: entry.value, expires: entry.expires });
-    return entry.value;
+    if (!entry || typeof entry.expires !== "number" || !("value" in entry)) return null;
+    return entry;
   } catch {
     return null;
   }
+}
+
+function getCache(key) {
+  const hit = cache.get(key);
+  if (hit && Date.now() <= hit.expires) return hit.value;
+  if (!key.startsWith("fd:")) return null;
+  const entry = readDiskCache(key);
+  if (entry && Date.now() <= entry.expires) {
+    cache.set(key, { value: entry.value, expires: entry.expires });
+    return entry.value;
+  }
+  return null;
+}
+
+function getStaleCache(key) {
+  if (!key.startsWith("fd:")) return null;
+  const hit = cache.get(key);
+  if (hit) return hit;
+  return readDiskCache(key);
 }
 
 function setCache(key, value, ttl = CACHE_TTL_MS) {
@@ -131,14 +161,28 @@ function fdCacheTtl(pathname) {
 // Evita que dos pestañas o dos clics simultáneos pidan lo mismo a la API.
 const inflight = new Map();
 
-function fd(pathname) {
-  const key = `fd:${pathname}`;
-  const cached = getCache(key);
-  if (cached) return Promise.resolve(cached);
+function fdRequest(key, pathname, { background = false } = {}) {
   if (inflight.has(key)) return inflight.get(key);
-  const request = fdFetch(key, pathname).finally(() => inflight.delete(key));
+  let request = fdFetch(key, pathname);
+  if (background) request = request.catch(() => null);
+  request = request.finally(() => inflight.delete(key));
   inflight.set(key, request);
   return request;
+}
+
+function fd(pathname) {
+  const key = `fd:${pathname}`;
+  const fresh = getCache(key);
+  if (fresh) return Promise.resolve(fresh);
+  const stale = getStaleCache(key);
+  if (stale) {
+    // Si la API falla o está limitada, se responde al instante con lo último
+    // guardado y se intenta actualizar en segundo plano. La página nunca se
+    // queda sin datos habiendo caché previa.
+    fdRequest(key, pathname, { background: true });
+    return Promise.resolve(stale.value);
+  }
+  return fdRequest(key, pathname);
 }
 
 async function fdFetch(key, pathname) {
@@ -215,22 +259,26 @@ function ensureAF(res) {
 }
 
 app.get("/api/competitions", async (req, res) => {
+  const fallback = () => Object.entries(COMPETITION_INFO).map(([code, info]) => ({
+    id: code, name: info.name, code, area: info.area, emblem: null, source: "fallback"
+  }));
   try {
     const result = [];
     if (TOKEN && TOKEN !== "PEGA_AQUI_TU_TOKEN") {
       const data = await fd("/competitions");
       const allowed = new Set(["TIER_ONE"]);
       for (const c of (data.competitions || [])) {
-        if (allowed.has(c.plan) && (c.type === "LEAGUE" || c.type === "CUP")) {
+        const code = String(c.code || "").toUpperCase();
+        if (allowed.has(c.plan) && (c.type === "LEAGUE" || c.type === "CUP") && SUPPORTED_COMPETITIONS.has(code)) {
           result.push({ id: String(c.code || c.id), name: c.name, code: c.code, area: c.area?.name, emblem: c.emblem, source: "fd" });
         }
       }
     }
-    if (AF_KEY && AF_KEY !== "PEGA_AQUI_TU_KEY") {
-      result.push({ id: "LIGAPRO", name: "LigaPro Serie A", code: "LIGAPRO", area: "Ecuador", emblem: null, source: "af" });
-    }
-    res.json({ competitions: result });
-  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
+    res.json({ competitions: result.length ? result : fallback() });
+  } catch (e) {
+    // La lista de ligas no debe romper la página: se devuelve la lista conocida.
+    res.json({ competitions: fallback(), degraded: true, warning: e.message });
+  }
 });
 
 function toDateStr(d) { return d.toISOString().slice(0,10); }
@@ -1093,6 +1141,7 @@ app.get("/api/parlay/football", async (req, res) => {
     for (const c of compData.competitions || []) {
       if (!allowed.has(c.plan)) continue;
       if (c.type !== "LEAGUE" && c.type !== "CUP") continue;
+      if (!SUPPORTED_COMPETITIONS.has(String(c.code).toUpperCase())) continue;
       if (only && String(c.code).toUpperCase() !== only) continue;
       comps.set(String(c.code).toUpperCase(), { code: c.code, name: c.name || c.code });
     }
@@ -2366,8 +2415,7 @@ app.get("/api/backtest/football", async (req, res) => {
       summary: s,
       note: (withOdds.length
         ? `1X2 mezcla el modelo con cuotas justas de ${withOdds.length} partidos. La columna "modelo" es la estimación sin mercado. `
-        : "No se encontraron cuotas de mercado para este rango; el 1X2 es solo del modelo. ") +
-        "El termómetro evalúa el pick de ambos marcan (BTTS).",
+        : "No se encontraron cuotas de mercado para este rango; el 1X2 es solo del modelo. "),
       rows: debug ? rows : rows.slice(-60).reverse()
     });
   } catch (e) { res.status(e.status || 500).json({ error: e.message, details: e.details }); }
@@ -2790,7 +2838,16 @@ app.post("/api/ai/screenshot", async (req, res) => {
   } catch (e) { res.status(e.status || 500).json({ error: e.message, raw: e.raw }); }
 });
 
-app.listen(PORT, () => { console.log(`FutbolStats Calc corriendo en http://localhost:${PORT}`); });
+app.listen(PORT, () => {
+  console.log(`FutbolStats Calc corriendo en http://localhost:${PORT}`);
+  // Precalienta el parley en segundo plano: si hay caché en disco responde
+  // rápido y deja listo el resultado para el primer clic del usuario.
+  setTimeout(() => {
+    fetch(`http://localhost:${PORT}/api/parlay/football?days=2`)
+      .then(r => r.text())
+      .catch(() => {});
+  }, 4000);
+});
 
 
 
